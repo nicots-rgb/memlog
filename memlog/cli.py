@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -15,12 +16,17 @@ from memlog import __version__
 from memlog.mcp_server import default_db_path, serve_stdio
 from memlog.schema import (
     day_snapshot,
+    export_profiles_markdown,
+    get_profiles,
     get_thread_context,
     life_stats,
+    list_people,
     on_this_day,
     open_db,
     person_summary,
+    rebuild_threads_table,
     search_life,
+    thread_timeline,
 )
 
 
@@ -111,16 +117,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_ph.add_argument("--self-name", default="Me", help="Display name for photo author.")
     p_ph.add_argument("--tz-offset", type=int, default=8, help="Local timezone offset from UTC in hours (default 8).")
 
+    # rebuild-stats
+    p_rb = sub.add_parser("rebuild-stats", help="Upgrade schema and rebuild the fast threads behavioral summary table.")
+    p_rb.add_argument("--db", type=Path, default=None)
+    p_rb.add_argument("--vault", type=Path, default=None)
+
     # search
     p_search = sub.add_parser("search", help="Full-text search across your timeline.")
     p_search.add_argument("query", nargs="+", help="Search query.")
     p_search.add_argument("--db", type=Path, default=None)
     p_search.add_argument("--vault", type=Path, default=None)
     p_search.add_argument("--person", default=None)
+    p_search.add_argument("--exclude-person", default=None)
     p_search.add_argument("--source", default=None)
     p_search.add_argument("--from", dest="date_from", default=None)
     p_search.add_argument("--to", dest="date_to", default=None)
     p_search.add_argument("--self", dest="self_only", action="store_true")
+    p_search.add_argument("--text-only", action="store_true")
+    p_search.add_argument("--group-by", choices=["thread"], default=None)
+    p_search.add_argument("--no-groups", action="store_true")
     p_search.add_argument("--limit", type=int, default=15)
 
     # day
@@ -145,9 +160,44 @@ def build_parser() -> argparse.ArgumentParser:
     # person
     p_per = sub.add_parser("person", help="Summarize history with a person (fuzzy name match).")
     p_per.add_argument("name", nargs="+")
-    p_per.add_argument("--limit", type=int, default=15)
+    p_per.add_argument("--limit", type=int, default=10)
     p_per.add_argument("--db", type=Path, default=None)
     p_per.add_argument("--vault", type=Path, default=None)
+
+    # people
+    p_ppl = sub.add_parser("people", help="List contacts with behavioral stats (burst, late_night, longevity, etc.).")
+    p_ppl.add_argument("--sort", dest="sort_by", choices=["total", "burst", "late_night", "longevity", "recent", "first_contact"], default="total")
+    p_ppl.add_argument("--from", dest="date_from", default=None)
+    p_ppl.add_argument("--to", dest="date_to", default=None)
+    p_ppl.add_argument("--min-msgs", type=int, default=30)
+    p_ppl.add_argument("--groups", action="store_true")
+    p_ppl.add_argument("--limit", type=int, default=30)
+    p_ppl.add_argument("--db", type=Path, default=None)
+    p_ppl.add_argument("--vault", type=Path, default=None)
+
+    # timeline
+    p_tl = sub.add_parser("timeline", help="Sample a person's full relationship arc or read chronologically.")
+    p_tl.add_argument("person", nargs="+")
+    p_tl.add_argument("--mode", choices=["arc", "chronological"], default="arc")
+    p_tl.add_argument("--from", dest="date_from", default=None)
+    p_tl.add_argument("--to", dest="date_to", default=None)
+    p_tl.add_argument("--limit", type=int, default=60)
+    p_tl.add_argument("--db", type=Path, default=None)
+    p_tl.add_argument("--vault", type=Path, default=None)
+
+    # profiles
+    p_pr = sub.add_parser("profiles", help="List saved curated dossiers and corrections.")
+    p_pr.add_argument("--query", default=None)
+    p_pr.add_argument("--kind", choices=["person", "milestone", "place", "topic"], default=None)
+    p_pr.add_argument("--limit", type=int, default=25)
+    p_pr.add_argument("--db", type=Path, default=None)
+    p_pr.add_argument("--vault", type=Path, default=None)
+
+    # export-notes
+    p_ex = sub.add_parser("export-notes", help="Export saved profiles to human-readable local Markdown files.")
+    p_ex.add_argument("--out", type=Path, default=None, help="Output folder (default <vault>/notes).")
+    p_ex.add_argument("--db", type=Path, default=None)
+    p_ex.add_argument("--vault", type=Path, default=None)
 
     # on-this-day
     p_otd = sub.add_parser("on-this-day", help="Compare MM-DD across every year in the vault.")
@@ -162,7 +212,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_st.add_argument("--vault", type=Path, default=None)
 
     # mcp
-    p_mcp = sub.add_parser("mcp", help="Run stdio MCP server (read-only).")
+    p_mcp = sub.add_parser("mcp", help="Run stdio MCP server.")
     p_mcp.add_argument("--db", type=Path, default=None)
     p_mcp.add_argument("--vault", type=Path, default=None)
 
@@ -217,6 +267,17 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     db_path = _resolve_db(args)
+
+    if args.cmd == "rebuild-stats":
+        t0 = time.perf_counter()
+        conn = open_db(db_path, readonly=False)
+        try:
+            n = rebuild_threads_table(conn)
+            _print_json({"db": str(db_path), "threads_indexed": n, "elapsed_sec": round(time.perf_counter() - t0, 2)})
+        finally:
+            conn.close()
+        return
+
     conn = open_db(db_path, readonly=True)
     try:
         if args.cmd == "search":
@@ -225,10 +286,14 @@ def main(argv: list[str] | None = None) -> None:
                     conn,
                     query=" ".join(args.query),
                     person=args.person,
+                    exclude_person=args.exclude_person,
                     source=args.source,
                     date_from=args.date_from,
                     date_to=args.date_to,
                     self_only=args.self_only,
+                    text_only=args.text_only,
+                    group_by=args.group_by,
+                    include_groups=not args.no_groups,
                     limit=args.limit,
                 )
             )
@@ -248,6 +313,34 @@ def main(argv: list[str] | None = None) -> None:
             _print_json(get_thread_context(conn, args.event_id, before=args.before, after=args.after))
         elif args.cmd == "person":
             _print_json(person_summary(conn, " ".join(args.name), limit=args.limit))
+        elif args.cmd == "people":
+            _print_json(
+                list_people(
+                    conn,
+                    sort_by=args.sort_by,
+                    date_from=args.date_from,
+                    date_to=args.date_to,
+                    min_messages=args.min_msgs,
+                    include_groups=args.groups,
+                    limit=args.limit,
+                )
+            )
+        elif args.cmd == "timeline":
+            _print_json(
+                thread_timeline(
+                    conn,
+                    person=" ".join(args.person),
+                    mode=args.mode,
+                    date_from=args.date_from,
+                    date_to=args.date_to,
+                    limit=args.limit,
+                )
+            )
+        elif args.cmd == "profiles":
+            _print_json(get_profiles(conn, query=args.query, kind=args.kind, limit=args.limit))
+        elif args.cmd == "export-notes":
+            out_dir = args.out or (db_path.parent / "notes")
+            _print_json(export_profiles_markdown(conn, out_dir))
         elif args.cmd == "on-this-day":
             _print_json(on_this_day(conn, args.month_day, include_groups=args.groups))
         elif args.cmd == "stats":

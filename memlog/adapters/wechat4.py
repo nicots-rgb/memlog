@@ -27,7 +27,7 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Any
 
-from memlog.schema import open_db, set_meta, sync_fts_incremental
+from memlog.schema import open_db, rebuild_threads_table, set_meta, sync_fts_incremental
 from memlog.secrets import read_secret_file, write_secret_file
 
 PAGE_SIZE = 4096
@@ -664,6 +664,8 @@ def sync_wechat4(
         out.commit()
 
     fts_added = sync_fts_incremental(out, rebuild=full_rebuild)
+    if full_rebuild or new_events > 0:
+        rebuild_threads_table(out)
     set_meta(out, "last_sync_at", now_iso)
     total_events = out.execute("SELECT COUNT(*) FROM events").fetchone()[0]
     out.commit()

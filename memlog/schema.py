@@ -1,4 +1,4 @@
-"""SQLite + CJK-aware FTS5 schema and read-only query engine for memlog."""
+"""SQLite + CJK-aware FTS5 schema, discovery primitives, and curated profiles layer for memlog."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import json
 import re
 import sqlite3
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +27,19 @@ SEARCHABLE_TYPES = (
     "email",
     "calendar",
     "note",
+)
+
+MEANINGFUL_TYPES = (
+    "text",
+    "quote",
+    "location",
+    "link",
+    "transfer",
+    "file",
+    "moment",
+    "photo",
+    "email",
+    "calendar",
 )
 
 SCHEMA_SQL = """
@@ -83,6 +96,58 @@ CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(
     location_name,
     tokenize='unicode61 remove_diacritics 2'
 );
+
+CREATE TABLE IF NOT EXISTS threads (
+    thread_id TEXT PRIMARY KEY,
+    thread_name TEXT NOT NULL,
+    source TEXT NOT NULL,
+    is_group INTEGER NOT NULL DEFAULT 0,
+    total INTEGER NOT NULL DEFAULT 0,
+    from_self INTEGER NOT NULL DEFAULT 0,
+    self_ratio REAL NOT NULL DEFAULT 0.0,
+    first_date TEXT,
+    last_date TEXT,
+    active_days INTEGER NOT NULL DEFAULT 0,
+    years_active INTEGER NOT NULL DEFAULT 0,
+    msgs_per_active_day REAL NOT NULL DEFAULT 0.0,
+    late_night_msgs INTEGER NOT NULL DEFAULT 0,
+    late_night_ratio REAL NOT NULL DEFAULT 0.0,
+    location_pins INTEGER NOT NULL DEFAULT 0,
+    peak_month TEXT,
+    peak_month_msgs INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_threads_name ON threads(thread_name);
+CREATE INDEX IF NOT EXISTS idx_threads_total ON threads(is_group, total DESC);
+
+CREATE TABLE IF NOT EXISTS profiles (
+    key TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    title TEXT NOT NULL,
+    relation TEXT DEFAULT '',
+    thread_id TEXT,
+    summary TEXT NOT NULL,
+    facts_json TEXT NOT NULL DEFAULT '{}',
+    user_verified INTEGER NOT NULL DEFAULT 0,
+    as_of_date TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_profiles_kind ON profiles(kind);
+CREATE INDEX IF NOT EXISTS idx_profiles_title ON profiles(title);
+CREATE INDEX IF NOT EXISTS idx_profiles_thread ON profiles(thread_id);
+
+CREATE TABLE IF NOT EXISTS profile_revisions (
+    rev_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    key TEXT NOT NULL,
+    title TEXT NOT NULL,
+    relation TEXT DEFAULT '',
+    summary TEXT NOT NULL,
+    facts_json TEXT NOT NULL,
+    user_verified INTEGER NOT NULL,
+    as_of_date TEXT NOT NULL,
+    archived_at TEXT NOT NULL
+);
 """
 
 
@@ -113,6 +178,120 @@ def get_meta(conn: sqlite3.Connection, key: str, default: str = "") -> str:
 
 def set_meta(conn: sqlite3.Connection, key: str, value: str) -> None:
     conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (key, value))
+
+
+def _has_table(conn: sqlite3.Connection, name: str) -> bool:
+    return (
+        conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone()
+        is not None
+    )
+
+
+def rebuild_threads_table(conn: sqlite3.Connection) -> int:
+    """Recompute fast per-thread behavioral summary table (~1-2s for 600K events)."""
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS threads (
+            thread_id TEXT PRIMARY KEY,
+            thread_name TEXT NOT NULL,
+            source TEXT NOT NULL,
+            is_group INTEGER NOT NULL DEFAULT 0,
+            total INTEGER NOT NULL DEFAULT 0,
+            from_self INTEGER NOT NULL DEFAULT 0,
+            self_ratio REAL NOT NULL DEFAULT 0.0,
+            first_date TEXT,
+            last_date TEXT,
+            active_days INTEGER NOT NULL DEFAULT 0,
+            years_active INTEGER NOT NULL DEFAULT 0,
+            msgs_per_active_day REAL NOT NULL DEFAULT 0.0,
+            late_night_msgs INTEGER NOT NULL DEFAULT 0,
+            late_night_ratio REAL NOT NULL DEFAULT 0.0,
+            location_pins INTEGER NOT NULL DEFAULT 0,
+            peak_month TEXT,
+            peak_month_msgs INTEGER NOT NULL DEFAULT 0
+        );
+        DELETE FROM threads;
+        """
+    )
+
+    # Peak month per thread
+    peak_map: dict[str, tuple[str, int]] = {}
+    for tid, ym, cnt in conn.execute(
+        """
+        SELECT thread_id, substr(date_local, 1, 7) AS ym, COUNT(*) AS c
+        FROM events
+        WHERE thread_id IS NOT NULL
+        GROUP BY thread_id, ym
+        """
+    ):
+        prev = peak_map.get(tid)
+        if prev is None or cnt > prev[1]:
+            peak_map[tid] = (ym, cnt)
+
+    rows = conn.execute(
+        """
+        SELECT
+            thread_id,
+            MAX(thread_name) AS thread_name,
+            MAX(source) AS source,
+            MAX(is_group) AS is_group,
+            COUNT(*) AS total,
+            SUM(is_self) AS from_self,
+            MIN(date_local) AS first_date,
+            MAX(date_local) AS last_date,
+            COUNT(DISTINCT date_local) AS active_days,
+            COUNT(DISTINCT substr(date_local, 1, 4)) AS years_active,
+            SUM(CASE WHEN time_local >= '23:00:00' OR time_local < '03:00:00' THEN 1 ELSE 0 END) AS late_night_msgs,
+            SUM(CASE WHEN location_name IS NOT NULL THEN 1 ELSE 0 END) AS location_pins
+        FROM events
+        WHERE thread_id IS NOT NULL
+        GROUP BY thread_id
+        """
+    ).fetchall()
+
+    to_insert = []
+    for r in rows:
+        tid = r["thread_id"]
+        total = r["total"] or 0
+        from_self = r["from_self"] or 0
+        active_days = r["active_days"] or 1
+        late_n = r["late_night_msgs"] or 0
+        pm, pm_c = peak_map.get(tid, ("", 0))
+        to_insert.append(
+            (
+                tid,
+                r["thread_name"] or tid,
+                r["source"] or "unknown",
+                r["is_group"] or 0,
+                total,
+                from_self,
+                round(from_self / total, 3) if total else 0.0,
+                r["first_date"],
+                r["last_date"],
+                r["active_days"] or 0,
+                r["years_active"] or 0,
+                round(total / active_days, 2),
+                late_n,
+                round(late_n / total, 3) if total else 0.0,
+                r["location_pins"] or 0,
+                pm,
+                pm_c,
+            )
+        )
+
+    conn.executemany(
+        """
+        INSERT INTO threads
+        (thread_id, thread_name, source, is_group, total, from_self, self_ratio,
+         first_date, last_date, active_days, years_active, msgs_per_active_day,
+         late_night_msgs, late_night_ratio, location_pins, peak_month, peak_month_msgs)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        """,
+        to_insert,
+    )
+    set_meta(conn, "threads_rebuilt_at", datetime.now(timezone.utc).isoformat())
+    conn.commit()
+    return len(to_insert)
 
 
 def sync_fts_incremental(conn: sqlite3.Connection, rebuild: bool = False) -> int:
@@ -165,14 +344,13 @@ def sync_fts_incremental(conn: sqlite3.Connection, rebuild: bool = False) -> int
     return added
 
 
-def build_fts_query(raw_query: str) -> str:
+def build_fts_query(raw_query: str, text_only: bool = False) -> str:
     """Turn a natural user/LLM query into a safe, CJK-aware FTS5 MATCH expression."""
     q = (raw_query or "").strip()
     if not q:
         return ""
 
     parts: list[str] = []
-    # Extract explicit quoted phrases first
     pos = 0
     for m in RE_QUOTED.finditer(q):
         before = q[pos : m.start()]
@@ -183,7 +361,12 @@ def build_fts_query(raw_query: str) -> str:
             parts.append(f'"{phrase}"')
         pos = m.end()
     parts.extend(_tokenize_unquoted(q[pos:]))
-    return " ".join(parts)
+    expr = " ".join(parts).strip()
+    if not expr:
+        return ""
+    if text_only:
+        return f"{{text location_name}} : ({expr})"
+    return expr
 
 
 def _tokenize_unquoted(segment: str) -> list[str]:
@@ -191,7 +374,6 @@ def _tokenize_unquoted(segment: str) -> list[str]:
     for tok in RE_WORD_OR_CJK.findall(segment):
         up = tok.upper()
         if up in ("OR", "AND", "NOT"):
-            # Only keep boolean operators if there is already a left-hand term
             if out and out[-1] not in ("OR", "AND", "NOT"):
                 out.append(up)
             continue
@@ -200,7 +382,6 @@ def _tokenize_unquoted(segment: str) -> list[str]:
             out.append(f'"{padded}"')
         else:
             out.append(f'"{tok}"')
-    # Trim trailing dangling boolean operator
     while out and out[-1] in ("OR", "AND", "NOT"):
         out.pop()
     return out
@@ -215,19 +396,63 @@ def _trim(s: str | None, max_len: int = 240) -> str:
     return s[: max_len - 1] + "…"
 
 
+def _resolve_person_thread(conn: sqlite3.Connection, name: str) -> sqlite3.Row | None:
+    """Resolve a fuzzy person/chat name to the best matching thread row."""
+    q = (name or "").strip()
+    if not q:
+        return None
+    like = f"%{q}%"
+    if _has_table(conn, "threads"):
+        rows = conn.execute(
+            """
+            SELECT * FROM threads
+            WHERE thread_name LIKE ?
+            ORDER BY
+                CASE WHEN lower(thread_name) = lower(?) THEN 0 ELSE 1 END,
+                is_group ASC,
+                total DESC
+            LIMIT 1
+            """,
+            (like, q),
+        ).fetchall()
+        if rows:
+            return rows[0]
+    rows = conn.execute(
+        """
+        SELECT thread_id, MAX(thread_name) AS thread_name, MAX(is_group) AS is_group,
+               COUNT(*) AS total, SUM(is_self) AS from_self,
+               MIN(date_local) AS first_date, MAX(date_local) AS last_date
+        FROM events
+        WHERE thread_name LIKE ?
+        GROUP BY thread_id
+        ORDER BY
+            CASE WHEN lower(MAX(thread_name)) = lower(?) THEN 0 ELSE 1 END,
+            is_group ASC,
+            total DESC
+        LIMIT 1
+        """,
+        (like, q),
+    ).fetchall()
+    return rows[0] if rows else None
+
+
 def search_life(
     conn: sqlite3.Connection,
     query: str,
     person: str | None = None,
+    exclude_person: str | None = None,
     source: str | None = None,
     date_from: str | None = None,
     date_to: str | None = None,
     self_only: bool = False,
+    text_only: bool = False,
+    group_by: str | None = None,
+    include_groups: bool = True,
     limit: int = 15,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     limit = max(1, min(int(limit), 50))
-    fts_q = build_fts_query(query)
+    fts_q = build_fts_query(query, text_only=text_only)
     if not fts_q:
         return {"error": "Empty query", "results": []}
 
@@ -237,6 +462,10 @@ def search_life(
         like = f"%{person.strip()}%"
         where.append("(e.thread_name LIKE ? OR e.sender_name LIKE ?)")
         params.extend([like, like])
+    if exclude_person:
+        ex_like = f"%{exclude_person.strip()}%"
+        where.append("COALESCE(e.thread_name, '') NOT LIKE ?")
+        params.append(ex_like)
     if source:
         where.append("e.source = ?")
         params.append(source.strip())
@@ -248,18 +477,81 @@ def search_life(
         params.append(date_to.strip())
     if self_only:
         where.append("e.is_self = 1")
+    if not include_groups:
+        where.append("e.is_group = 0")
+
+    where_sql = " AND ".join(where)
+
+    if group_by == "thread":
+        sql = f"""
+            SELECT
+                e.thread_id,
+                MAX(e.thread_name) AS thread_name,
+                MAX(e.is_group) AS is_group,
+                COUNT(*) AS hits,
+                SUM(e.is_self) AS from_self_hits,
+                MIN(e.date_local) AS first_hit,
+                MAX(e.date_local) AS last_hit
+            FROM events_fts f
+            JOIN events e ON e.id = f.rowid
+            WHERE {where_sql}
+            GROUP BY e.thread_id
+            ORDER BY hits DESC
+            LIMIT ?
+        """
+        rows = conn.execute(sql, [*params, limit]).fetchall()
+        grouped = []
+        for r in rows:
+            # Fetch 2 sample hits for this thread
+            samples = conn.execute(
+                f"""
+                SELECT e.id, e.date_local, e.sender_name, e.text
+                FROM events_fts f
+                JOIN events e ON e.id = f.rowid
+                WHERE {where_sql} AND e.thread_id = ?
+                ORDER BY bm25(events_fts)
+                LIMIT 2
+                """,
+                [*params, r["thread_id"]],
+            ).fetchall()
+            grouped.append(
+                {
+                    "thread": r["thread_name"],
+                    "is_group": bool(r["is_group"]),
+                    "hits": r["hits"],
+                    "from_self_hits": r["from_self_hits"] or 0,
+                    "first_hit": r["first_hit"],
+                    "last_hit": r["last_hit"],
+                    "samples": [
+                        {
+                            "event_id": s["id"],
+                            "date": s["date_local"],
+                            "sender": s["sender_name"],
+                            "text": _trim(s["text"], 140),
+                        }
+                        for s in samples
+                    ],
+                }
+            )
+        return {
+            "query": query,
+            "fts_query": fts_q,
+            "group_by": "thread",
+            "threads_matched": len(grouped),
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
+            "results": grouped,
+        }
 
     sql = f"""
         SELECT e.id, e.source, e.date_local, e.time_local, e.thread_name, e.is_group,
                e.sender_name, e.is_self, e.event_type, e.text, e.location_name
         FROM events_fts f
         JOIN events e ON e.id = f.rowid
-        WHERE {' AND '.join(where)}
+        WHERE {where_sql}
         ORDER BY bm25(events_fts)
         LIMIT ?
     """
-    params.append(limit)
-    rows = conn.execute(sql, params).fetchall()
+    rows = conn.execute(sql, [*params, limit]).fetchall()
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
 
     results = []
@@ -289,6 +581,285 @@ def search_life(
     }
 
 
+def list_people(
+    conn: sqlite3.Connection,
+    sort_by: str = "total",
+    date_from: str | None = None,
+    date_to: str | None = None,
+    min_messages: int = 30,
+    include_groups: bool = False,
+    limit: int = 30,
+) -> dict[str, Any]:
+    """List contacts with behavioral stats (burst intensity, late-night ratio, longevity, locations)."""
+    t0 = time.perf_counter()
+    limit = max(1, min(int(limit), 100))
+    min_messages = max(1, int(min_messages))
+
+    order_map = {
+        "total": "total DESC",
+        "burst": "msgs_per_active_day DESC, total DESC",
+        "late_night": "late_night_ratio DESC, total DESC",
+        "recent": "last_date DESC, total DESC",
+        "first_contact": "first_date ASC, total DESC",
+        "longevity": "active_days DESC, total DESC",
+    }
+    order_sql = order_map.get(sort_by, "total DESC")
+
+    use_fast_table = _has_table(conn, "threads") and not date_from and not date_to
+    if use_fast_table:
+        g_filter = "" if include_groups else "AND is_group = 0"
+        rows = conn.execute(
+            f"""
+            SELECT * FROM threads
+            WHERE total >= ? {g_filter}
+            ORDER BY {order_sql}
+            LIMIT ?
+            """,
+            (min_messages, limit),
+        ).fetchall()
+        people = [
+            {
+                "thread": r["thread_name"],
+                "is_group": bool(r["is_group"]),
+                "total": r["total"],
+                "from_self": r["from_self"],
+                "self_ratio": r["self_ratio"],
+                "first_date": r["first_date"],
+                "last_date": r["last_date"],
+                "active_days": r["active_days"],
+                "years_active": r["years_active"],
+                "msgs_per_active_day": r["msgs_per_active_day"],
+                "late_night_ratio": r["late_night_ratio"],
+                "location_pins": r["location_pins"],
+                "peak_month": r["peak_month"],
+                "peak_month_msgs": r["peak_month_msgs"],
+            }
+            for r in rows
+        ]
+    else:
+        where = ["thread_id IS NOT NULL"]
+        params: list[Any] = []
+        if not include_groups:
+            where.append("is_group = 0")
+        if date_from:
+            where.append("date_local >= ?")
+            params.append(date_from.strip())
+        if date_to:
+            where.append("date_local <= ?")
+            params.append(date_to.strip())
+
+        sql = f"""
+            SELECT
+                thread_id,
+                MAX(thread_name) AS thread_name,
+                MAX(is_group) AS is_group,
+                COUNT(*) AS total,
+                SUM(is_self) AS from_self,
+                ROUND(CAST(SUM(is_self) AS REAL) / COUNT(*), 3) AS self_ratio,
+                MIN(date_local) AS first_date,
+                MAX(date_local) AS last_date,
+                COUNT(DISTINCT date_local) AS active_days,
+                COUNT(DISTINCT substr(date_local, 1, 4)) AS years_active,
+                ROUND(CAST(COUNT(*) AS REAL) / COUNT(DISTINCT date_local), 2) AS msgs_per_active_day,
+                ROUND(CAST(SUM(CASE WHEN time_local >= '23:00:00' OR time_local < '03:00:00' THEN 1 ELSE 0 END) AS REAL) / COUNT(*), 3) AS late_night_ratio,
+                SUM(CASE WHEN location_name IS NOT NULL THEN 1 ELSE 0 END) AS location_pins
+            FROM events
+            WHERE {' AND '.join(where)}
+            GROUP BY thread_id
+            HAVING total >= ?
+            ORDER BY {order_sql}
+            LIMIT ?
+        """
+        rows = conn.execute(sql, [*params, min_messages, limit]).fetchall()
+        people = [
+            {
+                "thread": r["thread_name"],
+                "is_group": bool(r["is_group"]),
+                "total": r["total"],
+                "from_self": r["from_self"] or 0,
+                "self_ratio": r["self_ratio"] or 0.0,
+                "first_date": r["first_date"],
+                "last_date": r["last_date"],
+                "active_days": r["active_days"],
+                "years_active": r["years_active"],
+                "msgs_per_active_day": r["msgs_per_active_day"],
+                "late_night_ratio": r["late_night_ratio"] or 0.0,
+                "location_pins": r["location_pins"] or 0,
+            }
+            for r in rows
+        ]
+
+    # Attach saved relation tags from profiles if available
+    if _has_table(conn, "profiles") and people:
+        profs = {
+            (r["title"] or "").lower(): (r["relation"], bool(r["user_verified"]))
+            for r in conn.execute("SELECT title, relation, user_verified FROM profiles WHERE kind = 'person'").fetchall()
+        }
+        for p in people:
+            hit = profs.get((p["thread"] or "").lower())
+            if hit:
+                p["saved_relation"] = hit[0]
+                p["user_verified"] = hit[1]
+
+    return {
+        "sort_by": sort_by,
+        "date_from": date_from,
+        "date_to": date_to,
+        "min_messages": min_messages,
+        "count": len(people),
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
+        "people": people,
+    }
+
+
+def thread_timeline(
+    conn: sqlite3.Connection,
+    person: str,
+    mode: str = "arc",
+    date_from: str | None = None,
+    date_to: str | None = None,
+    limit: int = 60,
+) -> dict[str, Any]:
+    """Sample a person's full relationship arc or read chronologically over a date slice."""
+    t0 = time.perf_counter()
+    limit = max(12, min(int(limit), 180))
+    trow = _resolve_person_thread(conn, person)
+    if not trow:
+        return {"error": f"No thread matching '{person}'"}
+
+    tid = trow["thread_id"]
+    tname = trow["thread_name"]
+    placeholders = ",".join("?" for _ in MEANINGFUL_TYPES)
+    where = [f"thread_id = ?", f"event_type IN ({placeholders})", "length(COALESCE(text, '')) > 0"]
+    params: list[Any] = [tid, *MEANINGFUL_TYPES]
+    if date_from:
+        where.append("date_local >= ?")
+        params.append(date_from.strip())
+    if date_to:
+        where.append("date_local <= ?")
+        params.append(date_to.strip())
+    where_sql = " AND ".join(where)
+
+    locations = conn.execute(
+        f"SELECT id, date_local, time_local, sender_name, location_name FROM events "
+        f"WHERE thread_id = ? AND location_name IS NOT NULL "
+        f"{'AND date_local >= ?' if date_from else ''} {'AND date_local <= ?' if date_to else ''} "
+        f"ORDER BY ts ASC LIMIT 25",
+        [tid] + ([date_from.strip()] if date_from else []) + ([date_to.strip()] if date_to else []),
+    ).fetchall()
+
+    if mode == "chronological":
+        rows = conn.execute(
+            f"SELECT id, date_local, time_local, sender_name, event_type, text, location_name "
+            f"FROM events WHERE {where_sql} ORDER BY ts ASC, id ASC LIMIT ?",
+            [*params, limit + 1],
+        ).fetchall()
+        truncated = len(rows) > limit
+        rows = rows[:limit]
+        return {
+            "thread": tname,
+            "mode": "chronological",
+            "date_from": date_from,
+            "date_to": date_to,
+            "count": len(rows),
+            "truncated": truncated,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
+            "locations": [
+                {"event_id": r["id"], "date": r["date_local"], "sender": r["sender_name"], "location": r["location_name"]}
+                for r in locations
+            ],
+            "messages": [
+                {
+                    "event_id": r["id"],
+                    "date": r["date_local"],
+                    "time": r["time_local"],
+                    "sender": r["sender_name"],
+                    "type": r["event_type"],
+                    "text": _trim(r["text"], 220),
+                }
+                for r in rows
+            ],
+        }
+
+    # mode == "arc": sample evenly across the entire lifespan in coherent multi-turn windows
+    total_meaningful = conn.execute(f"SELECT COUNT(*) FROM events WHERE {where_sql}", params).fetchone()[0]
+    if total_meaningful <= limit:
+        rows = conn.execute(
+            f"SELECT id, date_local, time_local, sender_name, event_type, text "
+            f"FROM events WHERE {where_sql} ORDER BY ts ASC, id ASC",
+            params,
+        ).fetchall()
+        segments = [
+            {
+                "phase": "full_thread",
+                "messages": [
+                    {
+                        "event_id": r["id"],
+                        "date": r["date_local"],
+                        "time": r["time_local"],
+                        "sender": r["sender_name"],
+                        "type": r["event_type"],
+                        "text": _trim(r["text"], 220),
+                    }
+                    for r in rows
+                ],
+            }
+        ]
+    else:
+        labels = ["opening", "early", "mid_early", "mid_late", "late", "closing"]
+        n_seg = len(labels)
+        per_seg = max(4, limit // n_seg)
+        segments = []
+        seen_ids: set[int] = set()
+        for i, lbl in enumerate(labels):
+            if i == 0:
+                offset = 0
+            elif i == n_seg - 1:
+                offset = max(0, total_meaningful - per_seg)
+            else:
+                offset = int((total_meaningful - per_seg) * (i / (n_seg - 1)))
+            seg_rows = conn.execute(
+                f"SELECT id, date_local, time_local, sender_name, event_type, text "
+                f"FROM events WHERE {where_sql} ORDER BY ts ASC, id ASC LIMIT ? OFFSET ?",
+                [*params, per_seg, offset],
+            ).fetchall()
+            msgs = []
+            for r in seg_rows:
+                if r["id"] in seen_ids:
+                    continue
+                seen_ids.add(r["id"])
+                msgs.append(
+                    {
+                        "event_id": r["id"],
+                        "date": r["date_local"],
+                        "time": r["time_local"],
+                        "sender": r["sender_name"],
+                        "type": r["event_type"],
+                        "text": _trim(r["text"], 220),
+                    }
+                )
+            if msgs:
+                segments.append(
+                    {
+                        "phase": lbl,
+                        "span": f"{msgs[0]['date']} to {msgs[-1]['date']}",
+                        "messages": msgs,
+                    }
+                )
+
+    return {
+        "thread": tname,
+        "mode": "arc",
+        "total_meaningful_messages": total_meaningful,
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
+        "locations": [
+            {"event_id": r["id"], "date": r["date_local"], "sender": r["sender_name"], "location": r["location_name"]}
+            for r in locations
+        ],
+        "segments": segments,
+    }
+
+
 def day_snapshot(
     conn: sqlite3.Connection,
     date_str: str,
@@ -306,7 +877,6 @@ def day_snapshot(
     d_start = (center - timedelta(days=window_days)).isoformat()
     d_end = (center + timedelta(days=window_days)).isoformat()
 
-    # Optional HH:MM or HH:MM:SS slice within each day (mainly for drilling into afternoon/evening)
     t_from = (time_from or "").strip()
     t_to = (time_to or "").strip()
     if len(t_from) == 5:
@@ -314,20 +884,19 @@ def day_snapshot(
     if len(t_to) == 5:
         t_to += ":59"
 
-    # 1. Locations / photos / calendar / email anchors across the window
+    # Prioritize 1-on-1/self anchors above group promo pins
     anchors = conn.execute(
         """
-        SELECT id, source, date_local, time_local, thread_name, sender_name, event_type, text, location_name, lat, lon
+        SELECT id, source, date_local, time_local, thread_name, is_group, sender_name, event_type, text, location_name, lat, lon
         FROM events
         WHERE date_local BETWEEN ? AND ?
           AND (location_name IS NOT NULL OR source IN ('photo', 'calendar', 'email', 'wechat_moments'))
-        ORDER BY ts ASC
+        ORDER BY is_group ASC, ts ASC
         LIMIT 40
         """,
         (d_start, d_end),
     ).fetchall()
 
-    # 2. Active threads summary (separates 1-on-1 from noisy groups)
     threads_1to1 = conn.execute(
         """
         SELECT thread_name, COUNT(*) AS total, SUM(is_self) AS self_msgs
@@ -352,11 +921,9 @@ def day_snapshot(
         (d_start, d_end),
     ).fetchall()
 
-    # 3. High-signal message timeline (balanced per day so earlier days never starve center/later days)
     if include_groups:
         filter_sql = "event_type IN ('text','quote','location','link','transfer','file','moment','photo','email','calendar')"
     else:
-        # Include all 1-on-1 messages (both sides) + your own messages in groups + any locations/non-chat anchors
         filter_sql = (
             "(is_group = 0 OR is_self = 1 OR location_name IS NOT NULL OR source != 'wechat') "
             "AND event_type IN ('text','quote','location','link','transfer','file','moment','photo','email','calendar')"
@@ -366,7 +933,6 @@ def day_snapshot(
     if len(day_list) == 1:
         day_budgets = {day_list[0]: limit}
     else:
-        # Give center day half the budget and split the rest across surrounding days
         center_budget = max(20, limit // 2)
         side_budget = max(10, (limit - center_budget) // (len(day_list) - 1))
         day_budgets = {d: (center_budget if d == center.isoformat() else side_budget) for d in day_list}
@@ -375,7 +941,7 @@ def day_snapshot(
     truncated = False
     for d in day_list:
         b = day_budgets[d]
-        d_where = [f"date_local = ?", filter_sql]
+        d_where = ["date_local = ?", filter_sql]
         d_params: list[Any] = [d]
         if t_from:
             d_where.append("time_local >= ?")
@@ -419,6 +985,7 @@ def day_snapshot(
                 "time": r["time_local"],
                 "source": r["source"],
                 "thread": r["thread_name"],
+                "is_group": bool(r["is_group"]),
                 "sender": r["sender_name"],
                 "type": r["event_type"],
                 "location": r["location_name"],
@@ -519,42 +1086,65 @@ def get_thread_context(
     }
 
 
-def person_summary(conn: sqlite3.Connection, name: str, limit: int = 15) -> dict[str, Any]:
+def person_summary(conn: sqlite3.Connection, name: str, limit: int = 10) -> dict[str, Any]:
     t0 = time.perf_counter()
     q = (name or "").strip()
     if not q:
         return {"error": "Empty name"}
     like = f"%{q}%"
 
-    threads = conn.execute(
-        """
-        SELECT thread_id, thread_name, is_group,
-               COUNT(*) AS total,
-               SUM(is_self) AS from_self,
-               MIN(date_local) AS first_date,
-               MAX(date_local) AS last_date
-        FROM events
-        WHERE thread_name LIKE ? OR sender_name LIKE ?
-        GROUP BY thread_id, thread_name, is_group
-        ORDER BY is_group ASC, total DESC
-        LIMIT 10
-        """,
-        (like, like),
-    ).fetchall()
+    if _has_table(conn, "threads"):
+        threads = conn.execute(
+            """
+            SELECT * FROM threads
+            WHERE thread_name LIKE ?
+            ORDER BY
+                CASE WHEN lower(thread_name) = lower(?) THEN 0 ELSE 1 END,
+                is_group ASC,
+                total DESC
+            LIMIT 10
+            """,
+            (like, q),
+        ).fetchall()
+    else:
+        threads = conn.execute(
+            """
+            SELECT thread_id, MAX(thread_name) AS thread_name, MAX(is_group) AS is_group,
+                   COUNT(*) AS total, SUM(is_self) AS from_self,
+                   MIN(date_local) AS first_date, MAX(date_local) AS last_date
+            FROM events
+            WHERE thread_name LIKE ?
+            GROUP BY thread_id
+            ORDER BY is_group ASC, total DESC
+            LIMIT 10
+            """,
+            (like,),
+        ).fetchall()
+
+    # Always check saved profiles even if no raw thread matched yet
+    saved_profile = _lookup_saved_profile(conn, q, threads[0]["thread_id"] if threads else None)
 
     if not threads:
-        return {"query": q, "matched_threads": [], "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1)}
+        return {
+            "query": q,
+            "matched_threads": [],
+            "saved_profile": saved_profile,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
+        }
 
     primary = threads[0]
-    by_year = conn.execute(
+    tid = primary["thread_id"]
+    tname = primary["thread_name"]
+
+    monthly = conn.execute(
         """
-        SELECT substr(date_local, 1, 4) AS yr, COUNT(*) AS total, SUM(is_self) AS from_self
+        SELECT substr(date_local, 1, 7) AS ym, COUNT(*) AS total, SUM(is_self) AS from_self
         FROM events
         WHERE thread_id = ?
-        GROUP BY yr
-        ORDER BY yr ASC
+        GROUP BY ym
+        ORDER BY ym ASC
         """,
-        (primary["thread_id"],),
+        (tid,),
     ).fetchall()
 
     recent_locs = conn.execute(
@@ -563,26 +1153,69 @@ def person_summary(conn: sqlite3.Connection, name: str, limit: int = 15) -> dict
         FROM events
         WHERE thread_id = ? AND location_name IS NOT NULL
         ORDER BY ts DESC
-        LIMIT 10
+        LIMIT 12
         """,
-        (primary["thread_id"],),
+        (tid,),
+    ).fetchall()
+
+    opening_msgs = conn.execute(
+        """
+        SELECT id, date_local, time_local, sender_name, event_type, text
+        FROM events
+        WHERE thread_id = ? AND event_type IN ('text','quote','location','link') AND length(COALESCE(text,'')) > 0
+        ORDER BY ts ASC, id ASC
+        LIMIT 8
+        """,
+        (tid,),
     ).fetchall()
 
     recent_msgs = conn.execute(
         """
         SELECT id, date_local, time_local, sender_name, event_type, text
         FROM events
-        WHERE thread_id = ? AND event_type IN ('text','quote','location','link')
-        ORDER BY ts DESC
+        WHERE thread_id = ? AND event_type IN ('text','quote','location','link') AND length(COALESCE(text,'')) > 0
+        ORDER BY ts DESC, id DESC
         LIMIT ?
         """,
-        (primary["thread_id"], max(1, min(int(limit), 30))),
+        (tid, max(1, min(int(limit), 25))),
     ).fetchall()
     recent_msgs.reverse()
+
+    # Cross-chat mentions: what was said ABOUT this person in OTHER chats
+    mentions_res = search_life(
+        conn,
+        query=q,
+        exclude_person=tname,
+        text_only=True,
+        group_by="thread",
+        limit=6,
+    )
+    mentions = mentions_res.get("results", [])
+
+    primary_stats: dict[str, Any] = {
+        "thread": tname,
+        "total": primary["total"],
+        "from_self": primary["from_self"] or 0,
+        "first_date": primary["first_date"],
+        "last_date": primary["last_date"],
+    }
+    if "active_days" in primary.keys():
+        primary_stats.update(
+            {
+                "self_ratio": primary["self_ratio"],
+                "active_days": primary["active_days"],
+                "years_active": primary["years_active"],
+                "msgs_per_active_day": primary["msgs_per_active_day"],
+                "late_night_ratio": primary["late_night_ratio"],
+                "location_pins": primary["location_pins"],
+                "peak_month": primary["peak_month"],
+            }
+        )
 
     return {
         "query": q,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
+        "saved_profile": saved_profile,
         "matched_threads": [
             {
                 "thread": r["thread_name"],
@@ -594,10 +1227,11 @@ def person_summary(conn: sqlite3.Connection, name: str, limit: int = 15) -> dict
             }
             for r in threads
         ],
-        "primary_thread": primary["thread_name"],
-        "primary_by_year": [
-            {"year": r["yr"], "total": r["total"], "from_self": r["from_self"] or 0}
-            for r in by_year
+        "primary_thread": tname,
+        "primary_stats": primary_stats,
+        "monthly_cadence": [
+            {"month": r["ym"], "total": r["total"], "from_self": r["from_self"] or 0}
+            for r in monthly
         ],
         "recent_locations": [
             {
@@ -607,6 +1241,16 @@ def person_summary(conn: sqlite3.Connection, name: str, limit: int = 15) -> dict
                 "location": r["location_name"],
             }
             for r in recent_locs
+        ],
+        "opening_messages": [
+            {
+                "event_id": r["id"],
+                "date": r["date_local"],
+                "time": r["time_local"],
+                "sender": r["sender_name"],
+                "text": _trim(r["text"], 200),
+            }
+            for r in opening_msgs
         ],
         "recent_messages": [
             {
@@ -618,7 +1262,215 @@ def person_summary(conn: sqlite3.Connection, name: str, limit: int = 15) -> dict
             }
             for r in recent_msgs
         ],
+        "mentions_in_other_chats": mentions,
     }
+
+
+def _lookup_saved_profile(conn: sqlite3.Connection, name: str, thread_id: str | None) -> dict[str, Any] | None:
+    if not _has_table(conn, "profiles"):
+        return None
+    like = f"%{name}%"
+    row = None
+    if thread_id:
+        row = conn.execute("SELECT * FROM profiles WHERE thread_id = ? LIMIT 1", (thread_id,)).fetchone()
+    if row is None:
+        row = conn.execute(
+            "SELECT * FROM profiles WHERE lower(title) = lower(?) OR lower(key) = lower(?) OR title LIKE ? "
+            "ORDER BY user_verified DESC, updated_at DESC LIMIT 1",
+            (name, f"person:{_slug(name)}", like),
+        ).fetchone()
+    if row is None:
+        return None
+    return _format_profile_row(conn, row)
+
+
+def _slug(s: str) -> str:
+    return re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "-", (s or "").strip().lower()).strip("-")
+
+
+def _format_profile_row(conn: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
+    try:
+        facts = json.loads(row["facts_json"] or "{}")
+    except Exception:
+        facts = {}
+    out = {
+        "key": row["key"],
+        "kind": row["kind"],
+        "title": row["title"],
+        "relation": row["relation"],
+        "summary": row["summary"],
+        "facts": facts,
+        "user_verified": bool(row["user_verified"]),
+        "as_of_date": row["as_of_date"],
+        "updated_at": row["updated_at"],
+    }
+    if row["thread_id"] and row["as_of_date"]:
+        newer = conn.execute(
+            "SELECT COUNT(*) FROM events WHERE thread_id = ? AND date_local > ?",
+            (row["thread_id"], row["as_of_date"]),
+        ).fetchone()[0]
+        out["new_events_since_profile"] = newer
+    return out
+
+
+def save_profile(
+    conn: sqlite3.Connection,
+    key: str,
+    kind: str,
+    title: str,
+    summary: str,
+    relation: str = "",
+    facts: dict[str, Any] | None = None,
+    user_verified: bool = False,
+    merge_facts: bool = True,
+    as_of_date: str | None = None,
+) -> dict[str, Any]:
+    """Create or update a curated profile/dossier in the knowledge layer (never mutates events)."""
+    norm_kind = (kind or "person").strip().lower()
+    if norm_kind not in ("person", "milestone", "place", "topic"):
+        raise ValueError("kind must be one of: person, milestone, place, topic")
+    norm_key = (key or "").strip().lower()
+    if not norm_key:
+        norm_key = f"{norm_kind}:{_slug(title)}"
+    elif ":" not in norm_key:
+        norm_key = f"{norm_kind}:{_slug(norm_key)}"
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    if not as_of_date:
+        max_d = conn.execute("SELECT MAX(date_local) FROM events").fetchone()[0]
+        as_of_date = max_d or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+    # Link person profile to thread_id if a matching thread exists
+    thread_id = None
+    if norm_kind == "person":
+        tr = _resolve_person_thread(conn, title)
+        if tr:
+            thread_id = tr["thread_id"]
+
+    existing = conn.execute("SELECT * FROM profiles WHERE key = ?", (norm_key,)).fetchone()
+    merged_facts = dict(facts or {})
+    final_verified = 1 if user_verified else 0
+
+    if existing:
+        # Archive previous revision before updating
+        conn.execute(
+            """
+            INSERT INTO profile_revisions
+            (key, title, relation, summary, facts_json, user_verified, as_of_date, archived_at)
+            VALUES (?,?,?,?,?,?,?,?)
+            """,
+            (
+                existing["key"],
+                existing["title"],
+                existing["relation"],
+                existing["summary"],
+                existing["facts_json"],
+                existing["user_verified"],
+                existing["as_of_date"],
+                now_iso,
+            ),
+        )
+        if merge_facts:
+            try:
+                old_facts = json.loads(existing["facts_json"] or "{}")
+            except Exception:
+                old_facts = {}
+            old_facts.update(merged_facts)
+            merged_facts = old_facts
+        # Preserve user_verified=1 once verified unless explicitly overwritten
+        if existing["user_verified"] and not user_verified:
+            final_verified = 1
+        if not relation and existing["relation"]:
+            relation = existing["relation"]
+        if not thread_id and existing["thread_id"]:
+            thread_id = existing["thread_id"]
+
+    conn.execute(
+        """
+        INSERT OR REPLACE INTO profiles
+        (key, kind, title, relation, thread_id, summary, facts_json, user_verified, as_of_date, updated_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?)
+        """,
+        (
+            norm_key,
+            norm_kind,
+            title.strip(),
+            (relation or "").strip(),
+            thread_id,
+            summary.strip(),
+            json.dumps(merged_facts, ensure_ascii=False),
+            final_verified,
+            as_of_date,
+            now_iso,
+        ),
+    )
+    conn.commit()
+    saved = conn.execute("SELECT * FROM profiles WHERE key = ?", (norm_key,)).fetchone()
+    return {
+        "action": "updated" if existing else "created",
+        "profile": _format_profile_row(conn, saved),
+    }
+
+
+def get_profiles(
+    conn: sqlite3.Connection,
+    query: str | None = None,
+    kind: str | None = None,
+    limit: int = 25,
+) -> dict[str, Any]:
+    if not _has_table(conn, "profiles"):
+        return {"count": 0, "profiles": []}
+    limit = max(1, min(int(limit), 100))
+    where = ["1=1"]
+    params: list[Any] = []
+    if kind:
+        where.append("kind = ?")
+        params.append(kind.strip().lower())
+    if query and query.strip():
+        like = f"%{query.strip()}%"
+        where.append("(key LIKE ? OR title LIKE ? OR relation LIKE ? OR summary LIKE ? OR facts_json LIKE ?)")
+        params.extend([like, like, like, like, like])
+    rows = conn.execute(
+        f"SELECT * FROM profiles WHERE {' AND '.join(where)} ORDER BY user_verified DESC, updated_at DESC LIMIT ?",
+        [*params, limit],
+    ).fetchall()
+    return {
+        "count": len(rows),
+        "profiles": [_format_profile_row(conn, r) for r in rows],
+    }
+
+
+def export_profiles_markdown(conn: sqlite3.Connection, out_dir: Path) -> dict[str, Any]:
+    """Export curated profiles to human-readable local Markdown files."""
+    res = get_profiles(conn, limit=500)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    written = []
+    for p in res["profiles"]:
+        fname = f"{p['key'].replace(':', '_')}.md"
+        fp = out_dir / fname
+        badge = "USER-VERIFIED" if p["user_verified"] else "AI-INFERRED"
+        lines = [
+            f"# {p['title']} (`{p['key']}`)",
+            "",
+            f"- **Kind:** {p['kind']}",
+            f"- **Relation:** {p['relation'] or 'unspecified'}",
+            f"- **Status:** {badge} (as of `{p['as_of_date']}`)",
+            f"- **Updated:** `{p['updated_at']}`",
+            "",
+            "## Summary",
+            "",
+            p["summary"],
+            "",
+        ]
+        if p["facts"]:
+            lines.append("## Facts")
+            lines.append("")
+            for k, v in p["facts"].items():
+                lines.append(f"- **{k}:** {json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else v}")
+            lines.append("")
+        fp.write_text("\n".join(lines), encoding="utf-8")
+        written.append(str(fp))
+    return {"exported": len(written), "dir": str(out_dir), "files": written}
 
 
 def on_this_day(conn: sqlite3.Connection, month_day: str, include_groups: bool = False) -> dict[str, Any]:
@@ -654,7 +1506,7 @@ def on_this_day(conn: sqlite3.Connection, month_day: str, include_groups: bool =
             (d,),
         ).fetchall()
         locs = conn.execute(
-            "SELECT DISTINCT location_name FROM events WHERE date_local = ? AND location_name IS NOT NULL LIMIT 6",
+            "SELECT DISTINCT location_name FROM events WHERE date_local = ? AND location_name IS NOT NULL ORDER BY is_group ASC LIMIT 6",
             (d,),
         ).fetchall()
 
@@ -711,20 +1563,35 @@ def life_stats(conn: sqlite3.Connection) -> dict[str, Any]:
         "SELECT substr(date_local, 1, 4) AS yr, COUNT(*) AS c, SUM(is_self) AS s FROM events GROUP BY yr ORDER BY yr ASC"
     ).fetchall()
     loc_cnt = conn.execute("SELECT COUNT(*) FROM events WHERE location_name IS NOT NULL").fetchone()[0]
-    top_people = conn.execute(
-        """
-        SELECT thread_name, COUNT(*) AS total, SUM(is_self) AS from_self, MIN(date_local) AS first_d, MAX(date_local) AS last_d
-        FROM events
-        WHERE is_group = 0 AND source = 'wechat'
-        GROUP BY thread_name
-        ORDER BY from_self DESC, total DESC
-        LIMIT 12
-        """
-    ).fetchall()
+    prof_cnt = conn.execute("SELECT COUNT(*) FROM profiles").fetchone()[0] if _has_table(conn, "profiles") else 0
+
+    if _has_table(conn, "threads"):
+        top_people = conn.execute(
+            """
+            SELECT thread_name, total, from_self, first_date AS first_d, last_date AS last_d
+            FROM threads
+            WHERE is_group = 0
+            ORDER BY from_self DESC, total DESC
+            LIMIT 12
+            """
+        ).fetchall()
+    else:
+        top_people = conn.execute(
+            """
+            SELECT thread_name, COUNT(*) AS total, SUM(is_self) AS from_self, MIN(date_local) AS first_d, MAX(date_local) AS last_d
+            FROM events
+            WHERE is_group = 0 AND source = 'wechat'
+            GROUP BY thread_name
+            ORDER BY from_self DESC, total DESC
+            LIMIT 12
+            """
+        ).fetchall()
+
     return {
         "total_events": total or 0,
         "self_events": self_cnt or 0,
         "location_events": loc_cnt or 0,
+        "saved_profiles": prof_cnt,
         "date_span": {"from": min_d, "to": max_d},
         "last_sync": get_meta(conn, "last_sync_at", ""),
         "sources": [

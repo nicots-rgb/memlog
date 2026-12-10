@@ -8,7 +8,7 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Any
 
-from memlog.schema import open_db, set_meta, sync_fts_incremental
+from memlog.schema import open_db, rebuild_threads_table, set_meta, sync_fts_incremental
 
 PHOTO_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff"}
 
@@ -156,6 +156,8 @@ def sync_photos(
         inserted += cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
 
     fts_added = sync_fts_incremental(out, rebuild=False)
+    if inserted > 0:
+        rebuild_threads_table(out)
     set_meta(out, "last_sync_at", datetime.now(local_tz).isoformat())
     out.commit()
     out.close()

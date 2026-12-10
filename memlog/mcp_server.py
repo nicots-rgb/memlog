@@ -1,4 +1,8 @@
-"""Zero-dependency stdio MCP server for memlog (strictly read-only)."""
+"""Zero-dependency stdio MCP server for memlog.
+
+Raw events are strictly read-only. Only save_profile writes to the separate
+curated `profiles` / `profile_revisions` knowledge layer inside life.sqlite.
+"""
 
 from __future__ import annotations
 
@@ -12,22 +16,30 @@ from typing import Any
 from memlog import __version__
 from memlog.schema import (
     day_snapshot,
+    get_profiles,
     get_thread_context,
     life_stats,
+    list_people,
     on_this_day,
     open_db,
     person_summary,
+    save_profile,
     search_life,
+    thread_timeline,
 )
 
 INSTRUCTIONS = (
-    "Local-first read-only personal life timeline index (SQLite FTS5). "
-    "Use life_stats to see indexed date spans and sources; "
-    "day_snapshot for 'what did I do on date X'; "
-    "on_this_day for comparing a calendar date across years; "
-    "person_summary to find a person's chat history and fuzzy-match their display name; "
-    "search_life for full-text search (supports English, Spanish, and Chinese); "
-    "and get_thread_context to read surrounding messages around a hit."
+    "Local-first personal life timeline index (SQLite FTS5) plus a curated profiles/dossiers layer. "
+    "Raw events are read-only; only save_profile writes to curated profiles. "
+    "Workflow tips: "
+    "(1) For a specific date -> day_snapshot (use time_from/time_to if a busy day truncates); "
+    "(2) For a calendar date across years -> on_this_day; "
+    "(3) For a specific person -> person_summary (checks saved_profile, monthly cadence, opening/closing msgs, and cross-chat mentions), "
+    "then thread_timeline(person, mode='arc') to read the full relationship arc in one call; "
+    "(4) For macro discovery ('who have I dated?', 'who is my best friend?') -> combine list_people (burst, longevity, late_night) "
+    "with search_life(..., text_only=True, group_by='thread', include_groups=False) and get_profiles; "
+    "(5) After completing a deep portrait or receiving a user correction -> save_profile so future lookups stay fast and accurate "
+    "(only set user_verified=true when the user explicitly stated or confirmed a fact)."
 )
 
 
@@ -46,9 +58,8 @@ def tool_specs() -> list[dict[str, Any]]:
         {
             "name": "day_snapshot",
             "description": (
-                "Reconstruct what happened around a specific date (YYYY-MM-DD). Returns location pins/anchors, "
-                "most active 1-on-1 chats, active group chat counts, and a chronological timeline of 1-on-1 and self messages. "
-                "Use this first for questions like 'what did I do on New Year's Eve 2025?'."
+                "Reconstruct what happened on/around a specific date (YYYY-MM-DD). Returns location pins/anchors, "
+                "most active 1-on-1 chats, group chat counts, and chronological 1-on-1/self messages."
             ),
             "inputSchema": {
                 "type": "object",
@@ -56,11 +67,11 @@ def tool_specs() -> list[dict[str, Any]]:
                     "date": {"type": "string", "description": "Center date in YYYY-MM-DD format."},
                     "window_days": {
                         "type": "integer",
-                        "description": "Days before and after center date to include (default 0 = exact date; set 1 for +/- 1 day context, max 7).",
+                        "description": "Days before and after center date to include (default 0 = exact date; set 1 for +/-1 day, max 7).",
                     },
                     "include_groups": {
                         "type": "boolean",
-                        "description": "Include all other people's group-chat chatter (default false; your own group messages and location pins are always included).",
+                        "description": "Include other people's group-chat chatter (default false).",
                     },
                     "limit": {
                         "type": "integer",
@@ -68,7 +79,7 @@ def tool_specs() -> list[dict[str, Any]]:
                     },
                     "time_from": {
                         "type": "string",
-                        "description": "Optional start time filter in HH:MM (e.g. '12:00' to read afternoon/evening if a busy day truncated).",
+                        "description": "Optional start time filter in HH:MM (e.g. '12:00').",
                     },
                     "time_to": {
                         "type": "string",
@@ -81,19 +92,25 @@ def tool_specs() -> list[dict[str, Any]]:
         {
             "name": "search_life",
             "description": (
-                "BM25 full-text search across messages, locations, links, and notes (supports English, Spanish, and Chinese). "
-                "Returns ranked hits with event_id so you can call get_thread_context for full conversation context."
+                "BM25 full-text search across messages, locations, links, and notes (English, Spanish, Chinese). "
+                "Set text_only=true to search message bodies without thread_name hijacking results; "
+                "use exclude_person to find what was said ABOUT someone in OTHER chats; "
+                "use group_by='thread' to rank matching threads across the whole archive."
             ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "Search words or quoted phrases (e.g. 'birthday', '\"happy birthday\"', '生日', 'cumple')."},
+                    "query": {"type": "string", "description": "Search words, OR expressions, or quoted phrases (e.g. 'birthday', '生日', 'miss u OR kiss OR date')."},
                     "person": {"type": "string", "description": "Optional fuzzy filter on chat/person name."},
+                    "exclude_person": {"type": "string", "description": "Optional fuzzy filter to EXCLUDE a thread name (e.g. search 'Brenda' with exclude_person='Brenda' to see friend mentions)."},
                     "source": {"type": "string", "description": "Optional source filter (e.g. 'wechat', 'photo')."},
                     "date_from": {"type": "string", "description": "Optional inclusive start date YYYY-MM-DD."},
                     "date_to": {"type": "string", "description": "Optional inclusive end date YYYY-MM-DD."},
                     "self_only": {"type": "boolean", "description": "Only return events sent/authored by the user (default false)."},
-                    "limit": {"type": "integer", "description": "Max results (default 15, max 50)."},
+                    "text_only": {"type": "boolean", "description": "Search message text & location names only, ignoring thread_name/sender_name (default false)."},
+                    "group_by": {"type": "string", "enum": ["thread"], "description": "Set to 'thread' to aggregate hit counts + sample snippets per contact instead of raw message list."},
+                    "include_groups": {"type": "boolean", "description": "Include group chats (default true; set false for 1-on-1 discovery)."},
+                    "limit": {"type": "integer", "description": "Max results or grouped threads (default 15, max 50)."},
                 },
                 "required": ["query"],
             },
@@ -104,7 +121,7 @@ def tool_specs() -> list[dict[str, Any]]:
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "event_id": {"type": "integer", "description": "Numeric event_id returned by search_life, day_snapshot, person_summary, or on_this_day."},
+                    "event_id": {"type": "integer", "description": "Numeric event_id from another tool result."},
                     "before": {"type": "integer", "description": "Messages before anchor (default 12, max 40)."},
                     "after": {"type": "integer", "description": "Messages after anchor (default 12, max 40)."},
                 },
@@ -114,16 +131,59 @@ def tool_specs() -> list[dict[str, Any]]:
         {
             "name": "person_summary",
             "description": (
-                "Fuzzy-match a person's name/remark/nickname across chats and return matched threads, "
-                "first/last contact dates, activity by year, shared location pins, and recent messages."
+                "Fast fuzzy person lookup (<5ms). Returns saved_profile (if previously profiled or corrected), "
+                "behavioral stats, monthly cadence, opening AND recent messages, shared location pins, "
+                "and mentions of this person in OTHER chats."
             ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "name": {"type": "string", "description": "Partial or full name/nickname to look up."},
-                    "limit": {"type": "integer", "description": "Number of recent messages to include (default 15, max 30)."},
+                    "limit": {"type": "integer", "description": "Number of recent messages to include (default 10, max 25)."},
                 },
                 "required": ["name"],
+            },
+        },
+        {
+            "name": "thread_timeline",
+            "description": (
+                "Sample a person's entire conversation arc in ONE call without guessing event_ids. "
+                "mode='arc' pulls balanced multi-turn windows across opening, early, mid, late, and closing phases plus all locations. "
+                "mode='chronological' reads sequentially over an optional date_from..date_to range."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "person": {"type": "string", "description": "Fuzzy person or chat name."},
+                    "mode": {"type": "string", "enum": ["arc", "chronological"], "description": "Default 'arc'."},
+                    "date_from": {"type": "string", "description": "Optional start date YYYY-MM-DD."},
+                    "date_to": {"type": "string", "description": "Optional end date YYYY-MM-DD."},
+                    "limit": {"type": "integer", "description": "Max total messages across segments (default 60, max 180)."},
+                },
+                "required": ["person"],
+            },
+        },
+        {
+            "name": "list_people",
+            "description": (
+                "Macro discovery across all contacts with behavioral metrics: first_date, last_date, active_days, "
+                "years_active, msgs_per_active_day (burst intensity), self_ratio, late_night_ratio (23:00-03:00), "
+                "location_pins, peak_month, and any saved_relation tag. Ideal for 'who have I dated?' or 'who is my best friend?'."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sort_by": {
+                        "type": "string",
+                        "enum": ["total", "burst", "late_night", "longevity", "recent", "first_contact"],
+                        "description": "Ranking metric (default 'total').",
+                    },
+                    "date_from": {"type": "string", "description": "Optional inclusive start date YYYY-MM-DD."},
+                    "date_to": {"type": "string", "description": "Optional inclusive end date YYYY-MM-DD."},
+                    "min_messages": {"type": "integer", "description": "Minimum total messages threshold (default 30)."},
+                    "include_groups": {"type": "boolean", "description": "Include group chats (default false)."},
+                    "limit": {"type": "integer", "description": "Max contacts to return (default 30, max 100)."},
+                },
             },
         },
         {
@@ -140,13 +200,64 @@ def tool_specs() -> list[dict[str, Any]]:
         },
         {
             "name": "life_stats",
-            "description": "Show indexed date range, sources, event counts by year, location count, and top 1-on-1 contacts.",
+            "description": "Show indexed date range, sources, yearly counts, location count, saved profile count, and top 1-on-1 contacts.",
             "inputSchema": {"type": "object", "properties": {}},
+        },
+        {
+            "name": "get_profiles",
+            "description": "List or search saved curated dossiers, relationship summaries, and user-verified corrections stored in memlog.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Optional keyword/name filter."},
+                    "kind": {"type": "string", "enum": ["person", "milestone", "place", "topic"], "description": "Optional profile kind filter."},
+                    "limit": {"type": "integer", "description": "Max profiles (default 25, max 100)."},
+                },
+            },
+        },
+        {
+            "name": "save_profile",
+            "description": (
+                "Save or update a curated dossier or user correction in the separate `profiles` knowledge layer "
+                "(previous versions are archived automatically; raw events are never modified). "
+                "Set user_verified=true ONLY when the user explicitly confirmed or corrected the facts."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "key": {"type": "string", "description": "Stable key like 'person:brenda' or 'topic:shanghai-dating'."},
+                    "kind": {"type": "string", "enum": ["person", "milestone", "place", "topic"], "description": "Profile type."},
+                    "title": {"type": "string", "description": "Display name (e.g. 'Brenda', 'Shanghai Dating Timeline')."},
+                    "relation": {"type": "string", "description": "Short tag like 'partner', 'dated', 'best-friend', 'cousin', 'friend', 'coworker'."},
+                    "summary": {"type": "string", "description": "Concise, evidence-backed summary or timeline."},
+                    "facts": {"type": "object", "description": "Structured key-value facts (e.g. birthday, active_window, how_we_met, places, corrections)."},
+                    "user_verified": {"type": "boolean", "description": "True ONLY if the user explicitly stated/confirmed these facts (default false = AI-inferred)."},
+                    "as_of_date": {"type": "string", "description": "Optional YYYY-MM-DD evidence cutoff (defaults to latest indexed event date)."},
+                },
+                "required": ["key", "kind", "title", "summary"],
+            },
         },
     ]
 
 
 def dispatch_tool(db_path: Path, name: str, args: dict[str, Any]) -> dict[str, Any]:
+    if name == "save_profile":
+        conn = open_db(db_path, readonly=False)
+        try:
+            return save_profile(
+                conn,
+                key=str(args.get("key", "")),
+                kind=str(args.get("kind", "person")),
+                title=str(args.get("title", "")),
+                summary=str(args.get("summary", "")),
+                relation=str(args.get("relation", "")),
+                facts=args.get("facts") if isinstance(args.get("facts"), dict) else None,
+                user_verified=bool(args.get("user_verified", False)),
+                as_of_date=args.get("as_of_date"),
+            )
+        finally:
+            conn.close()
+
     conn = open_db(db_path, readonly=True)
     try:
         if name == "day_snapshot":
@@ -164,10 +275,14 @@ def dispatch_tool(db_path: Path, name: str, args: dict[str, Any]) -> dict[str, A
                 conn,
                 query=str(args.get("query", "")),
                 person=args.get("person"),
+                exclude_person=args.get("exclude_person"),
                 source=args.get("source"),
                 date_from=args.get("date_from"),
                 date_to=args.get("date_to"),
                 self_only=bool(args.get("self_only", False)),
+                text_only=bool(args.get("text_only", False)),
+                group_by=args.get("group_by"),
+                include_groups=bool(args.get("include_groups", True)),
                 limit=int(args.get("limit", 15)),
             )
         if name == "get_thread_context":
@@ -181,7 +296,26 @@ def dispatch_tool(db_path: Path, name: str, args: dict[str, Any]) -> dict[str, A
             return person_summary(
                 conn,
                 name=str(args.get("name", "")),
-                limit=int(args.get("limit", 15)),
+                limit=int(args.get("limit", 10)),
+            )
+        if name == "thread_timeline":
+            return thread_timeline(
+                conn,
+                person=str(args.get("person", "")),
+                mode=str(args.get("mode", "arc")),
+                date_from=args.get("date_from"),
+                date_to=args.get("date_to"),
+                limit=int(args.get("limit", 60)),
+            )
+        if name == "list_people":
+            return list_people(
+                conn,
+                sort_by=str(args.get("sort_by", "total")),
+                date_from=args.get("date_from"),
+                date_to=args.get("date_to"),
+                min_messages=int(args.get("min_messages", 30)),
+                include_groups=bool(args.get("include_groups", False)),
+                limit=int(args.get("limit", 30)),
             )
         if name == "on_this_day":
             return on_this_day(
@@ -191,6 +325,13 @@ def dispatch_tool(db_path: Path, name: str, args: dict[str, Any]) -> dict[str, A
             )
         if name == "life_stats":
             return life_stats(conn)
+        if name == "get_profiles":
+            return get_profiles(
+                conn,
+                query=args.get("query"),
+                kind=args.get("kind"),
+                limit=int(args.get("limit", 25)),
+            )
         raise ValueError(f"Unknown tool: {name}")
     finally:
         conn.close()
