@@ -39,10 +39,10 @@ INSTRUCTIONS = (
     "then thread_timeline(person, mode='arc') to read the full relationship arc in one call; "
     "(4) BROAD-DISCOVERY PROTOCOL (CRITICAL for exhaustive/count questions like 'how many people did I date?', 'every trip I took', 'who is my best friend?'): "
     "NEVER answer from memory of an earlier top-15 list. Always run a systematic sweep first: "
-    "(a) for travel/location history -> call list_places(group_by='country') or list_places(group_by='trip') across the full photo+location archive (2017-present); "
+    "(a) for travel/location history -> call list_places(group_by='country') and list_places(group_by='trip') (auto-excludes home base and splits domestic trips by GPS distance); "
     "(b) for people discovery -> call list_people with date windows + min_active_days=3 + min_self_ratio=0.25 + max_self_ratio=0.75 + limit=80 (across total, burst, and late_night sorts — this filters out 1-day spam/delivery bursts), "
-    "(c) run search_life(..., text_only=True, group_by='thread', include_groups=False, limit=40) with signal keywords (both in-chat signals AND friend-chat mentions like 'tinder OR bumble OR hinge OR date'), "
-    "(d) inspect EVERY serious candidate with person_summary (which includes peak_month_sample) or thread_timeline(mode='arc') before counting; "
+    "(c) run search_life(..., text_only=True, group_by='thread', include_groups=False, limit=40) across BOTH explicit keywords (apps/labels like 'tinder OR bumble OR hinge OR 约会 OR cita') AND softer romantic/meeting signals ('\"miss u\" OR kiss OR \"last night\" OR \"come over\" OR hotel OR 想你 OR 宝贝'), "
+    "(d) inspect EVERY serious candidate with person_summary (which includes peak_month_sample) AND call thread_timeline(person, mode='arc') on every ambiguous/coin-flip candidate before counting; "
     "(5) After completing a deep portrait or receiving a user correction -> save_profile (set user_verified=true ONLY when the user explicitly stated/confirmed a fact; pass null for a fact key to delete it, or replace_facts=true)."
 )
 
@@ -198,7 +198,8 @@ def tool_specs() -> list[dict[str, Any]]:
             "name": "list_places",
             "description": (
                 "Summarize travel history and geographic footprint from GPS-tagged photos & locations. "
-                "Use group_by='country' for all countries visited, group_by='trip' for chronological country/city trips, "
+                "Use group_by='country' for all countries visited, group_by='trip' for chronological trips "
+                "(auto-detects & excludes home base by default and splits domestic trips by GPS distance), "
                 "or group_by='place' for top cities/neighborhoods."
             ),
             "inputSchema": {
@@ -213,7 +214,8 @@ def tool_specs() -> list[dict[str, Any]]:
                         "description": "Aggregation mode (default 'trip').",
                     },
                     "source": {"type": "string", "description": "Source filter: 'photo' (default), 'wechat', or 'all'."},
-                    "limit": {"type": "integer", "description": "Max entries to return (default 60, max 200)."},
+                    "include_home": {"type": "boolean", "description": "In trip mode, include home-base days (default false = trips away from home only)."},
+                    "limit": {"type": "integer", "description": "Max entries to return (default 100, max 300)."},
                 },
             },
         },
@@ -362,7 +364,8 @@ def dispatch_tool(db_path: Path, name: str, args: dict[str, Any]) -> dict[str, A
                 date_to=args.get("date_to"),
                 group_by=str(args.get("group_by", "trip")),
                 source=args.get("source", "photo"),
-                limit=int(args.get("limit", 60)),
+                include_home=bool(args.get("include_home", False)),
+                limit=int(args.get("limit", 100)),
             )
         if name == "on_this_day":
             return on_this_day(

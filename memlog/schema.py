@@ -10,6 +10,8 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from memlog.geo import haversine_km
+
 RE_CJK = re.compile(r"([\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff])")
 RE_QUOTED = re.compile(r'"([^"]+)"')
 RE_WORD_OR_CJK = re.compile(r"[\w\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]+", re.UNICODE)
@@ -1687,6 +1689,60 @@ def life_stats(conn: sqlite3.Connection) -> dict[str, Any]:
     }
 
 
+def _detect_home_base(conn: sqlite3.Connection, source: str | None = "photo") -> dict[str, Any] | None:
+    """Auto-detect the user's primary home centroid (~65 km radius) from GPS-tagged events."""
+    where = ["lat IS NOT NULL", "lon IS NOT NULL", "location_name IS NOT NULL"]
+    params: list[Any] = []
+    if source and source.strip().lower() != "all":
+        where.append("source = ?")
+        params.append(source.strip().lower())
+
+    rows = conn.execute(
+        f"SELECT date_local, location_name, lat, lon FROM events WHERE {' AND '.join(where)}",
+        params,
+    ).fetchall()
+    if not rows:
+        return None
+
+    total_days = len({r["date_local"] for r in rows})
+    cell_days: dict[tuple[float, float], set[str]] = {}
+    cell_pts: dict[tuple[float, float], list[tuple[float, float]]] = {}
+    for r in rows:
+        cell = (round(float(r["lat"]) * 2) / 2, round(float(r["lon"]) * 2) / 2)
+        cell_days.setdefault(cell, set()).add(r["date_local"])
+        cell_pts.setdefault(cell, []).append((float(r["lat"]), float(r["lon"])))
+
+    top_cell, top_day_set = max(cell_days.items(), key=lambda kv: len(kv[1]))
+    if len(top_day_set) < 20 or (total_days > 0 and len(top_day_set) / total_days < 0.25):
+        return None
+
+    pts = cell_pts[top_cell]
+    lats = sorted(p[0] for p in pts)
+    lons = sorted(p[1] for p in pts)
+    h_lat = lats[len(lats) // 2]
+    h_lon = lons[len(lons) // 2]
+
+    radius_km = 65.0
+    home_days: set[str] = set()
+    loc_counts: dict[str, int] = {}
+    for r in rows:
+        if haversine_km(float(r["lat"]), float(r["lon"]), h_lat, h_lon) <= radius_km:
+            home_days.add(r["date_local"])
+            loc_counts[r["location_name"]] = loc_counts.get(r["location_name"], 0) + 1
+
+    top_loc = max(loc_counts.items(), key=lambda kv: kv[1])[0] if loc_counts else ""
+    parts = [p.strip() for p in top_loc.split(",") if p.strip()]
+    home_country = parts[-1] if parts else ""
+    return {
+        "label": top_loc,
+        "country": home_country,
+        "lat": round(h_lat, 4),
+        "lon": round(h_lon, 4),
+        "radius_km": radius_km,
+        "days": len(home_days),
+    }
+
+
 def list_places(
     conn: sqlite3.Connection,
     query: str | None = None,
@@ -1694,11 +1750,17 @@ def list_places(
     date_to: str | None = None,
     group_by: str = "trip",
     source: str | None = "photo",
-    limit: int = 60,
+    include_home: bool = False,
+    limit: int = 100,
 ) -> dict[str, Any]:
-    """Summarize geographic footprint and trips from GPS-tagged events (photos & locations)."""
+    """Summarize geographic footprint and trips from GPS-tagged events (photos & locations).
+
+    In `trip` mode, auto-detects the user's home base (~65 km centroid) and excludes home-base
+    days by default (`include_home=False`) so returning home always cleanly separates domestic
+    trips. Domestic trips also split when consecutive stops jump >450 km.
+    """
     t0 = time.perf_counter()
-    limit = max(1, min(int(limit), 200))
+    limit = max(1, min(int(limit), 300))
     mode = (group_by or "trip").strip().lower()
     if mode not in ("trip", "country", "place"):
         mode = "trip"
@@ -1720,7 +1782,7 @@ def list_places(
 
     rows = conn.execute(
         f"""
-        SELECT date_local, location_name
+        SELECT date_local, location_name, lat, lon
         FROM events
         WHERE {' AND '.join(where)}
         ORDER BY date_local ASC, ts ASC
@@ -1731,6 +1793,9 @@ def list_places(
     def _country_of(loc: str) -> str:
         parts = [p.strip() for p in loc.split(",") if p.strip()]
         return parts[-1] if parts else loc
+
+    home_info = _detect_home_base(conn, source=source) if mode == "trip" else None
+    home_days_skipped = 0
 
     if mode == "country":
         by_c: dict[str, dict[str, Any]] = {}
@@ -1784,18 +1849,53 @@ def list_places(
             for x in out_rows
         ]
     else:
-        # Chronological trip segments: merge consecutive same-country visits separated by <= 6 days
+        # Chronological trip segments with GPS-distance splitting & home-base exclusion
+        skip_home = bool(home_info and not include_home and not (query and query.strip()))
+        h_lat = home_info["lat"] if home_info else 0.0
+        h_lon = home_info["lon"] if home_info else 0.0
+        h_rad = home_info["radius_km"] if home_info else 65.0
+        h_country = home_info["country"] if home_info else ""
+
         trips: list[dict[str, Any]] = []
+        returned_home = False
+        skipped_dates: set[str] = set()
+
         for r in rows:
             d, loc = r["date_local"], r["location_name"]
+            lat, lon = r["lat"], r["lon"]
+            is_home = bool(
+                home_info
+                and lat is not None
+                and lon is not None
+                and haversine_km(float(lat), float(lon), h_lat, h_lon) <= h_rad
+            )
+            if is_home and skip_home:
+                returned_home = True
+                skipped_dates.add(d)
+                continue
+
             c = _country_of(loc)
             cur_dt = date.fromisoformat(d)
-            if trips and trips[-1]["country"] == c and (cur_dt - trips[-1]["_last_dt"]).days <= 6:
+
+            can_merge = False
+            if trips and not returned_home:
+                prev = trips[-1]
+                gap_days = (cur_dt - prev["_last_dt"]).days
+                if prev["country"] == c and gap_days <= 6:
+                    if c == h_country and lat is not None and lon is not None and prev["_last_gps"] is not None:
+                        dist_km = haversine_km(float(lat), float(lon), prev["_last_gps"][0], prev["_last_gps"][1])
+                        can_merge = dist_km <= 450.0
+                    else:
+                        can_merge = True
+
+            if can_merge:
                 t = trips[-1]
                 t["to_date"] = d
                 t["_last_dt"] = cur_dt
                 t["_days"].add(d)
                 t["events"] += 1
+                if lat is not None and lon is not None:
+                    t["_last_gps"] = (float(lat), float(lon))
                 if loc not in t["_places"]:
                     t["_places"].append(loc)
             else:
@@ -1804,25 +1904,31 @@ def list_places(
                         "from_date": d,
                         "to_date": d,
                         "country": c,
+                        "is_domestic": bool(h_country and c == h_country),
                         "events": 1,
                         "_days": {d},
                         "_places": [loc],
                         "_last_dt": cur_dt,
+                        "_last_gps": (float(lat), float(lon)) if (lat is not None and lon is not None) else None,
                     }
                 )
+            returned_home = False
+
+        home_days_skipped = len(skipped_dates)
         results = [
             {
                 "from_date": t["from_date"],
                 "to_date": t["to_date"],
                 "country": t["country"],
+                "is_domestic": t["is_domestic"],
                 "days": len(t["_days"]),
                 "events": t["events"],
-                "places": t["_places"][:10],
+                "places": t["_places"][:15],
             }
             for t in trips[:limit]
         ]
 
-    return {
+    payload: dict[str, Any] = {
         "group_by": mode,
         "source": source or "all",
         "total_matching_events": len(rows),
@@ -1830,3 +1936,10 @@ def list_places(
         "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
         "results": results,
     }
+    if mode == "trip" and home_info:
+        payload["home_detected"] = home_info
+        payload["home_days_excluded"] = home_days_skipped
+        if len(trips) > limit:
+            payload["truncated"] = True
+            payload["total_trips"] = len(trips)
+    return payload

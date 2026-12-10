@@ -205,7 +205,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_pl.add_argument("--to", dest="date_to", default=None)
     p_pl.add_argument("--group-by", choices=["trip", "country", "place"], default="trip")
     p_pl.add_argument("--source", default="photo")
-    p_pl.add_argument("--limit", type=int, default=60)
+    p_pl.add_argument("--include-home", action="store_true")
+    p_pl.add_argument("--limit", type=int, default=100)
     p_pl.add_argument("--db", type=Path, default=None)
     p_pl.add_argument("--vault", type=Path, default=None)
 
@@ -386,6 +387,7 @@ def main(argv: list[str] | None = None) -> None:
                     date_to=args.date_to,
                     group_by=args.group_by,
                     source=args.source,
+                    include_home=args.include_home,
                     limit=args.limit,
                 )
             )

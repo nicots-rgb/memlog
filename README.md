@@ -46,7 +46,7 @@ python memlog.py install-hermes
 
 This backs up `config.yaml` and registers `memlog` under `mcp_servers:` pointing strictly at your local `life.sqlite`.
 
-## MCP Tools (v0.2.2)
+## MCP Tools (v0.2.3)
 
 | Tool | Purpose |
 |---|---|

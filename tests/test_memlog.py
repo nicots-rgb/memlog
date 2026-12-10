@@ -300,7 +300,7 @@ class MemlogTests(unittest.TestCase):
 
     def test_mcp_jsonrpc_v02_all_11_tools(self) -> None:
         r_init = handle_jsonrpc_request(self.db_path, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-        self.assertEqual(r_init["result"]["serverInfo"]["version"], "0.2.2")
+        self.assertEqual(r_init["result"]["serverInfo"]["version"], "0.2.3")
 
         r_list = handle_jsonrpc_request(self.db_path, {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
         names = [t["name"] for t in r_list["result"]["tools"]]
@@ -396,6 +396,39 @@ class MemlogTests(unittest.TestCase):
             self.assertNotIn("Photos", [p["thread"] for p in ppl["people"]])
         finally:
             conn.close()
+
+        # 1b. Home-base auto-detection + domestic GPS-distance splitting
+        db2 = Path(self.tmp.name) / "trips.sqlite"
+        c2 = open_db(db2, readonly=False)
+        try:
+            trip_rows = []
+            # 25 home days in synthetic HomeCity (40.71, -74.00)
+            for i in range(25):
+                day = f"2024-01-{i+1:02d}"
+                trip_rows.append(("photo", f"h:{i}", 1704067200 + i * 86400, day, "12:00:00", "photos", "Photos", 0, "self", "Alex", 1, "photo", "Home", "HomeCity, Exampleland", 40.71 + i * 0.001, -74.00, None))
+            # Short domestic trip A (150 km away: 42.0, -74.0) on Jan 26-27
+            trip_rows.append(("photo", "t:a1", 1706227200, "2024-01-26", "12:00:00", "photos", "Photos", 0, "self", "Alex", 1, "photo", "TripA", "LakeTown, Exampleland", 42.0, -74.0, None))
+            trip_rows.append(("photo", "t:a2", 1706313600, "2024-01-27", "12:00:00", "photos", "Photos", 0, "self", "Alex", 1, "photo", "TripA", "LakeTown, Exampleland", 42.05, -74.0, None))
+            # Return home Jan 28 -> MUST split Trip A from Trip B even though <6 days and same country!
+            trip_rows.append(("photo", "h:ret", 1706400000, "2024-01-28", "12:00:00", "photos", "Photos", 0, "self", "Alex", 1, "photo", "Home", "HomeCity, Exampleland", 40.71, -74.00, None))
+            # Domestic trip B (same city LakeTown, Jan 29)
+            trip_rows.append(("photo", "t:b1", 1706486400, "2024-01-29", "12:00:00", "photos", "Photos", 0, "self", "Alex", 1, "photo", "TripB", "LakeTown, Exampleland", 42.0, -74.0, None))
+            # Far domestic flight (>1000 km away, Jan 30) -> MUST split from Trip B!
+            trip_rows.append(("photo", "t:c1", 1706572800, "2024-01-30", "12:00:00", "photos", "Photos", 0, "self", "Alex", 1, "photo", "TripC", "CoastCity, Exampleland", 30.0, -81.0, None))
+            c2.executemany(
+                "INSERT INTO events (source, source_id, ts, date_local, time_local, thread_id, thread_name, is_group, sender_id, sender_name, is_self, event_type, text, location_name, lat, lon, meta_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                trip_rows,
+            )
+            c2.commit()
+            res_trips = list_places(c2, group_by="trip")
+            self.assertEqual(res_trips["home_detected"]["label"], "HomeCity, Exampleland")
+            self.assertEqual(res_trips["home_days_excluded"], 26)
+            self.assertEqual(res_trips["count"], 3)
+            self.assertEqual([t["from_date"] for t in res_trips["results"]], ["2024-01-26", "2024-01-29", "2024-01-30"])
+            self.assertEqual(res_trips["results"][0]["days"], 2)
+            self.assertEqual(res_trips["results"][2]["places"], ["CoastCity, Exampleland"])
+        finally:
+            c2.close()
 
         # 2. OfflineGeocoder neighborhood + metro major_city formatting
         geo_dir = Path(self.tmp.name) / "geo"
