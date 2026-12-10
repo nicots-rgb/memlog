@@ -20,6 +20,7 @@ from memlog.schema import (
     get_thread_context,
     life_stats,
     list_people,
+    list_places,
     on_this_day,
     open_db,
     person_summary,
@@ -38,9 +39,10 @@ INSTRUCTIONS = (
     "then thread_timeline(person, mode='arc') to read the full relationship arc in one call; "
     "(4) BROAD-DISCOVERY PROTOCOL (CRITICAL for exhaustive/count questions like 'how many people did I date?', 'every trip I took', 'who is my best friend?'): "
     "NEVER answer from memory of an earlier top-15 list. Always run a systematic sweep first: "
-    "(a) call list_people with date windows + min_active_days=3 + min_self_ratio=0.25 + max_self_ratio=0.75 + limit=80 (across total, burst, and late_night sorts — this filters out 1-day spam/delivery bursts), "
-    "(b) run search_life(..., text_only=True, group_by='thread', include_groups=False, limit=40) with signal keywords (both in-chat signals AND friend-chat mentions like 'tinder OR bumble OR hinge OR date'), "
-    "(c) inspect EVERY serious candidate with person_summary (which includes peak_month_sample) or thread_timeline(mode='arc') before counting; "
+    "(a) for travel/location history -> call list_places(group_by='country') or list_places(group_by='trip') across the full photo+location archive (2017-present); "
+    "(b) for people discovery -> call list_people with date windows + min_active_days=3 + min_self_ratio=0.25 + max_self_ratio=0.75 + limit=80 (across total, burst, and late_night sorts — this filters out 1-day spam/delivery bursts), "
+    "(c) run search_life(..., text_only=True, group_by='thread', include_groups=False, limit=40) with signal keywords (both in-chat signals AND friend-chat mentions like 'tinder OR bumble OR hinge OR date'), "
+    "(d) inspect EVERY serious candidate with person_summary (which includes peak_month_sample) or thread_timeline(mode='arc') before counting; "
     "(5) After completing a deep portrait or receiving a user correction -> save_profile (set user_verified=true ONLY when the user explicitly stated/confirmed a fact; pass null for a fact key to delete it, or replace_facts=true)."
 )
 
@@ -104,7 +106,7 @@ def tool_specs() -> list[dict[str, Any]]:
                 "properties": {
                     "query": {"type": "string", "description": "Search words, OR expressions, or quoted phrases (e.g. 'birthday', '生日', 'miss u OR kiss OR date')."},
                     "person": {"type": "string", "description": "Optional fuzzy filter on chat/person name."},
-                    "exclude_person": {"type": "string", "description": "Optional fuzzy filter to EXCLUDE a thread name (e.g. search 'Brenda' with exclude_person='Brenda' to see friend mentions)."},
+                    "exclude_person": {"type": "string", "description": "Optional fuzzy filter to EXCLUDE a thread name (e.g. search 'Jordan' with exclude_person='Jordan' to see friend mentions)."},
                     "source": {"type": "string", "description": "Optional source filter (e.g. 'wechat', 'photo')."},
                     "date_from": {"type": "string", "description": "Optional inclusive start date YYYY-MM-DD."},
                     "date_to": {"type": "string", "description": "Optional inclusive end date YYYY-MM-DD."},
@@ -193,6 +195,29 @@ def tool_specs() -> list[dict[str, Any]]:
             },
         },
         {
+            "name": "list_places",
+            "description": (
+                "Summarize travel history and geographic footprint from GPS-tagged photos & locations. "
+                "Use group_by='country' for all countries visited, group_by='trip' for chronological country/city trips, "
+                "or group_by='place' for top cities/neighborhoods."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Optional fuzzy filter on city, neighborhood, or country (e.g. 'Japan', 'Kyoto', 'Dubai')."},
+                    "date_from": {"type": "string", "description": "Optional inclusive start date YYYY-MM-DD."},
+                    "date_to": {"type": "string", "description": "Optional inclusive end date YYYY-MM-DD."},
+                    "group_by": {
+                        "type": "string",
+                        "enum": ["trip", "country", "place"],
+                        "description": "Aggregation mode (default 'trip').",
+                    },
+                    "source": {"type": "string", "description": "Source filter: 'photo' (default), 'wechat', or 'all'."},
+                    "limit": {"type": "integer", "description": "Max entries to return (default 60, max 200)."},
+                },
+            },
+        },
+        {
             "name": "on_this_day",
             "description": "Compare a calendar date (MM-DD, e.g. '12-10') across every year in the archive.",
             "inputSchema": {
@@ -231,9 +256,9 @@ def tool_specs() -> list[dict[str, Any]]:
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "key": {"type": "string", "description": "Stable key like 'person:brenda' or 'topic:shanghai-dating'."},
+                    "key": {"type": "string", "description": "Stable key like 'person:jordan' or 'topic:travel-timeline'."},
                     "kind": {"type": "string", "enum": ["person", "milestone", "place", "topic"], "description": "Profile type."},
-                    "title": {"type": "string", "description": "Display name (e.g. 'Brenda', 'Shanghai Dating Timeline')."},
+                    "title": {"type": "string", "description": "Display name (e.g. 'Jordan', '2024 Travel Timeline')."},
                     "relation": {"type": "string", "description": "Short tag like 'partner', 'dated', 'best-friend', 'cousin', 'friend', 'coworker'."},
                     "summary": {"type": "string", "description": "Concise, evidence-backed summary or timeline."},
                     "facts": {"type": "object", "description": "Structured key-value facts (merges into existing facts; pass null for a key to delete it)."},
@@ -328,6 +353,16 @@ def dispatch_tool(db_path: Path, name: str, args: dict[str, Any]) -> dict[str, A
                 max_self_ratio=float(args["max_self_ratio"]) if args.get("max_self_ratio") is not None else None,
                 include_groups=bool(args.get("include_groups", False)),
                 limit=int(args.get("limit", 30)),
+            )
+        if name == "list_places":
+            return list_places(
+                conn,
+                query=args.get("query"),
+                date_from=args.get("date_from"),
+                date_to=args.get("date_to"),
+                group_by=str(args.get("group_by", "trip")),
+                source=args.get("source", "photo"),
+                limit=int(args.get("limit", 60)),
             )
         if name == "on_this_day":
             return on_this_day(

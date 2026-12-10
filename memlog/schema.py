@@ -6,7 +6,7 @@ import json
 import re
 import sqlite3
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -612,7 +612,7 @@ def list_people(
 
     use_fast_table = _has_table(conn, "threads") and not date_from and not date_to
     if use_fast_table:
-        conds = ["total >= ?", "active_days >= ?"]
+        conds = ["source != 'photo'", "total >= ?", "active_days >= ?"]
         params: list[Any] = [min_messages, min_active_days]
         if not include_groups:
             conds.append("is_group = 0")
@@ -650,7 +650,7 @@ def list_people(
             for r in rows
         ]
     else:
-        where = ["thread_id IS NOT NULL"]
+        where = ["thread_id IS NOT NULL", "source != 'photo'"]
         params = []
         if not include_groups:
             where.append("is_group = 0")
@@ -1642,7 +1642,7 @@ def life_stats(conn: sqlite3.Connection) -> dict[str, Any]:
             """
             SELECT thread_name, total, from_self, first_date AS first_d, last_date AS last_d
             FROM threads
-            WHERE is_group = 0
+            WHERE is_group = 0 AND source != 'photo'
             ORDER BY from_self DESC, total DESC
             LIMIT 12
             """
@@ -1684,4 +1684,149 @@ def life_stats(conn: sqlite3.Connection) -> dict[str, Any]:
             }
             for r in top_people
         ],
+    }
+
+
+def list_places(
+    conn: sqlite3.Connection,
+    query: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    group_by: str = "trip",
+    source: str | None = "photo",
+    limit: int = 60,
+) -> dict[str, Any]:
+    """Summarize geographic footprint and trips from GPS-tagged events (photos & locations)."""
+    t0 = time.perf_counter()
+    limit = max(1, min(int(limit), 200))
+    mode = (group_by or "trip").strip().lower()
+    if mode not in ("trip", "country", "place"):
+        mode = "trip"
+
+    where = ["location_name IS NOT NULL", "length(trim(location_name)) > 0"]
+    params: list[Any] = []
+    if source and source.strip().lower() != "all":
+        where.append("source = ?")
+        params.append(source.strip().lower())
+    if date_from:
+        where.append("date_local >= ?")
+        params.append(date_from.strip())
+    if date_to:
+        where.append("date_local <= ?")
+        params.append(date_to.strip())
+    if query and query.strip():
+        where.append("location_name LIKE ?")
+        params.append(f"%{query.strip()}%")
+
+    rows = conn.execute(
+        f"""
+        SELECT date_local, location_name
+        FROM events
+        WHERE {' AND '.join(where)}
+        ORDER BY date_local ASC, ts ASC
+        """,
+        params,
+    ).fetchall()
+
+    def _country_of(loc: str) -> str:
+        parts = [p.strip() for p in loc.split(",") if p.strip()]
+        return parts[-1] if parts else loc
+
+    if mode == "country":
+        by_c: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            d, loc = r["date_local"], r["location_name"]
+            c = _country_of(loc)
+            ent = by_c.setdefault(c, {"country": c, "days": set(), "events": 0, "first_date": d, "last_date": d, "places": {}})
+            ent["days"].add(d)
+            ent["events"] += 1
+            if d < ent["first_date"]:
+                ent["first_date"] = d
+            if d > ent["last_date"]:
+                ent["last_date"] = d
+            ent["places"][loc] = ent["places"].get(loc, 0) + 1
+        out_rows = sorted(by_c.values(), key=lambda x: (-len(x["days"]), -x["events"], x["country"]))[:limit]
+        results = [
+            {
+                "country": x["country"],
+                "days": len(x["days"]),
+                "events": x["events"],
+                "first_date": x["first_date"],
+                "last_date": x["last_date"],
+                "top_places": [k for k, _ in sorted(x["places"].items(), key=lambda kv: -kv[1])[:8]],
+            }
+            for x in out_rows
+        ]
+    elif mode == "place":
+        by_p: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            d, loc = r["date_local"], r["location_name"]
+            ent = by_p.setdefault(
+                loc,
+                {"location": loc, "country": _country_of(loc), "days": set(), "events": 0, "first_date": d, "last_date": d},
+            )
+            ent["days"].add(d)
+            ent["events"] += 1
+            if d < ent["first_date"]:
+                ent["first_date"] = d
+            if d > ent["last_date"]:
+                ent["last_date"] = d
+        out_rows = sorted(by_p.values(), key=lambda x: (-len(x["days"]), -x["events"], x["location"]))[:limit]
+        results = [
+            {
+                "location": x["location"],
+                "country": x["country"],
+                "days": len(x["days"]),
+                "events": x["events"],
+                "first_date": x["first_date"],
+                "last_date": x["last_date"],
+            }
+            for x in out_rows
+        ]
+    else:
+        # Chronological trip segments: merge consecutive same-country visits separated by <= 6 days
+        trips: list[dict[str, Any]] = []
+        for r in rows:
+            d, loc = r["date_local"], r["location_name"]
+            c = _country_of(loc)
+            cur_dt = date.fromisoformat(d)
+            if trips and trips[-1]["country"] == c and (cur_dt - trips[-1]["_last_dt"]).days <= 6:
+                t = trips[-1]
+                t["to_date"] = d
+                t["_last_dt"] = cur_dt
+                t["_days"].add(d)
+                t["events"] += 1
+                if loc not in t["_places"]:
+                    t["_places"].append(loc)
+            else:
+                trips.append(
+                    {
+                        "from_date": d,
+                        "to_date": d,
+                        "country": c,
+                        "events": 1,
+                        "_days": {d},
+                        "_places": [loc],
+                        "_last_dt": cur_dt,
+                    }
+                )
+        results = [
+            {
+                "from_date": t["from_date"],
+                "to_date": t["to_date"],
+                "country": t["country"],
+                "days": len(t["_days"]),
+                "events": t["events"],
+                "places": t["_places"][:10],
+            }
+            for t in trips[:limit]
+        ]
+
+    return {
+        "group_by": mode,
+        "source": source or "all",
+        "total_matching_events": len(rows),
+        "count": len(results),
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
+        "results": results,
     }

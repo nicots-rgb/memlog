@@ -20,13 +20,18 @@ pip install pycryptodome zstandard Pillow
 # 1. Sync local Windows WeChat 4.x history into ~/life-archive/life.sqlite
 python memlog.py sync wechat --self-name "YourName"
 
-# 2. (Optional) Index photo timestamps & GPS metadata from a local folder (no raw images copied)
+# 2a. (Optional) Index photo timestamps & GPS metadata directly from a USB-connected Android/Samsung phone (Windows MTP, zero raw copies)
+python memlog.py sync mtp --self-name "YourName" --folders "DCIM/Camera,DCIM/Trip"
+
+# 2b. (Optional) Or index photo timestamps & GPS metadata from a local folder
 python memlog.py sync photos "D:/PhoneBackup/DCIM/Camera" --self-name "YourName"
 
 # 3. Query from the CLI
 python memlog.py stats
 python memlog.py day 2025-12-31
 python memlog.py on-this-day 12-10
+python memlog.py places --group-by country
+python memlog.py places --group-by trip
 python memlog.py people --sort burst --min-msgs 100
 python memlog.py timeline "Jordan" --mode arc
 python memlog.py search "birthday" --text-only --group-by thread --no-groups
@@ -41,16 +46,17 @@ python memlog.py install-hermes
 
 This backs up `config.yaml` and registers `memlog` under `mcp_servers:` pointing strictly at your local `life.sqlite`.
 
-## MCP Tools (v0.2.0)
+## MCP Tools (v0.2.2)
 
 | Tool | Purpose |
 |---|---|
 | `day_snapshot` | Reconstruct what happened on/around `YYYY-MM-DD` (supports `time_from`/`time_to` slicing) |
 | `search_life` | CJK-aware BM25 search with `text_only`, `exclude_person`, and `group_by="thread"` discovery |
 | `get_thread_context` | Pull surrounding conversation turns before/after any `event_id` |
-| `person_summary` | Fast `<5ms` person dossier: saved profile, monthly cadence, opening/closing msgs, cross-chat mentions |
+| `person_summary` | Fast `<5ms` person dossier: saved profile, monthly cadence, opening/peak/recent msgs, cross-chat mentions |
 | `thread_timeline` | Sample a relationship's full arc in one call (`mode="arc"`) or read chronologically over a date slice |
 | `list_people` | Behavioral radar across all contacts (`burst`, `late_night`, `longevity`, `total`, `recent`, `first_contact`) |
+| `list_places` | Travel & geographic footprint summary (`trip`, `country`, `place`) from offline-geocoded photo GPS |
 | `on_this_day` | Compare `MM-DD` across every year in your vault |
 | `life_stats` | Inspect indexed date range, sources, yearly counts, location pins, and saved profile count |
 | `get_profiles` | List or search curated dossiers and user-verified corrections |

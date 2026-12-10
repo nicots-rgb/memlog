@@ -7,7 +7,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from memlog.adapters.mtp_photos import cluster_photo_records, infer_dt_from_filename
 from memlog.adapters.wechat4 import parse_wechat_message
+from memlog.exif_fast import parse_jpeg_exif_header
+from memlog.geo import OfflineGeocoder
 from memlog.mcp_server import handle_jsonrpc_request
 from memlog.schema import (
     build_fts_query,
@@ -17,6 +20,7 @@ from memlog.schema import (
     get_thread_context,
     life_stats,
     list_people,
+    list_places,
     on_this_day,
     open_db,
     person_summary,
@@ -43,7 +47,8 @@ def _seed_synthetic_db(db_path: Path) -> None:
         ("wechat", "s0:6", 1715310000, "2024-05-10", "11:00:00", "wx_lin", "Lin Wei", 0, "wx_me", "Alex", 1, "text", "祝你生日快乐！晚上一起吃饭吧", None, None, None, None),
         ("wechat", "s0:7", 1746846000, "2025-05-10", "11:00:00", "wx_lin", "Lin Wei", 0, "wx_me", "Alex", 1, "text", "Feliz cumple otra vez! Also Jordan says hi", None, None, None, None),
         # Earlier year same calendar day (12-31)
-        ("photo", "photo:2023/nye.jpg", 1704020400, "2023-12-31", "19:00:00", "photos", "Photos", 0, "self", "Alex", 1, "photo", "[Photo] nye.jpg @ GPS(35.6762, 139.6503)", "GPS(35.6762, 139.6503)", 35.6762, 139.6503, None),
+        ("photo", "photo:2023/nye.jpg", 1704020400, "2023-12-31", "19:00:00", "photos", "Photos", 0, "self", "Alex", 1, "photo", "[Photos] 3 photos/videos in Roppongi, Tokyo, Japan (19:00; DCIM/Camera)", "Roppongi, Tokyo, Japan", 35.6619, 139.7281, None),
+        ("photo", "photo:2024/nyd.jpg", 1704106800, "2024-01-01", "11:00:00", "photos", "Photos", 0, "self", "Alex", 1, "photo", "[Photos] 2 photos/videos in Kyoto, Japan (11:00; DCIM/Camera)", "Kyoto, Japan", 35.0116, 135.7681, None),
     ]
     # Add 30 arc messages for synthetic thread "Samira" across 3 months
     base_ts = 1700000000
@@ -264,8 +269,9 @@ class MemlogTests(unittest.TestCase):
             self.assertEqual([y["date"] for y in otd["years"]], ["2023-12-31", "2024-12-31"])
 
             st = life_stats(conn)
-            self.assertEqual(st["total_events"], 39)
-            self.assertEqual(st["location_events"], 2)
+            self.assertEqual(st["total_events"], 40)
+            self.assertEqual(st["location_events"], 3)
+            self.assertNotIn("Photos", [t["thread"] for t in st["top_1on1_threads"]])
         finally:
             conn.close()
 
@@ -292,9 +298,9 @@ class MemlogTests(unittest.TestCase):
         self.assertEqual(txt3, "Hello group")
         self.assertEqual(pref3, "wxid_member1")
 
-    def test_mcp_jsonrpc_v02_all_10_tools(self) -> None:
+    def test_mcp_jsonrpc_v02_all_11_tools(self) -> None:
         r_init = handle_jsonrpc_request(self.db_path, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-        self.assertEqual(r_init["result"]["serverInfo"]["version"], "0.2.1")
+        self.assertEqual(r_init["result"]["serverInfo"]["version"], "0.2.2")
 
         r_list = handle_jsonrpc_request(self.db_path, {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
         names = [t["name"] for t in r_list["result"]["tools"]]
@@ -307,6 +313,7 @@ class MemlogTests(unittest.TestCase):
                 "person_summary",
                 "thread_timeline",
                 "list_people",
+                "list_places",
                 "on_this_day",
                 "life_stats",
                 "get_profiles",
@@ -362,6 +369,98 @@ class MemlogTests(unittest.TestCase):
         res2 = _install_hermes(Path(self.tmp.name), cfg)
         self.assertEqual(res2["action"], "updated")
         self.assertEqual(cfg.read_text(encoding="utf-8").count("  memlog:"), 1)
+
+    def test_list_places_and_offline_photo_pipeline(self) -> None:
+        from datetime import timedelta, timezone
+        import struct
+
+        # 1. list_places across trip / country / place modes
+        conn = open_db(self.db_path, readonly=True)
+        try:
+            trips = list_places(conn, group_by="trip")
+            self.assertEqual(trips["count"], 1)
+            self.assertEqual(trips["results"][0]["country"], "Japan")
+            self.assertEqual(trips["results"][0]["from_date"], "2023-12-31")
+            self.assertEqual(trips["results"][0]["to_date"], "2024-01-01")
+
+            countries = list_places(conn, group_by="country")
+            self.assertEqual(countries["results"][0]["country"], "Japan")
+            self.assertEqual(countries["results"][0]["days"], 2)
+
+            places = list_places(conn, query="Kyoto", group_by="place")
+            self.assertEqual(places["count"], 1)
+            self.assertEqual(places["results"][0]["location"], "Kyoto, Japan")
+
+            # list_people excludes synthetic photo threads
+            ppl = list_people(conn, min_messages=1)
+            self.assertNotIn("Photos", [p["thread"] for p in ppl["people"]])
+        finally:
+            conn.close()
+
+        # 2. OfflineGeocoder neighborhood + metro major_city formatting
+        geo_dir = Path(self.tmp.name) / "geo"
+        geo_dir.mkdir()
+        (geo_dir / "countryInfo.txt").write_text("JP\tJPN\t392\tJA\tJapan\n", encoding="utf-8")
+        (geo_dir / "cities5000.txt").write_text(
+            "1\tRoppongi\tRoppongi\t\t35.662\t139.731\tP\tPPL\tJP\t\t\t\t\t\t12000\t\t\tAsia/Tokyo\t2024-01-01\n"
+            "2\tTokyo\tTokyo\t\t35.689\t139.692\tP\tPPLC\tJP\t\t\t\t\t\t9733276\t\t\tAsia/Tokyo\t2024-01-01\n"
+            "3\tKyoto\tKyoto\t\t35.011\t135.768\tP\tPPLA\tJP\t\t\t\t\t\t1465000\t\t\tAsia/Tokyo\t2024-01-01\n",
+            encoding="utf-8",
+        )
+        geo = OfflineGeocoder(geo_dir)
+        self.assertEqual(geo.lookup(35.6619, 139.7281)["label"], "Roppongi, Tokyo, Japan")
+        self.assertEqual(geo.lookup(35.012, 135.769)["label"], "Kyoto, Japan")
+
+        # 3. infer_dt_from_filename + cluster_photo_records nearest-in-time folding
+        tz8 = timezone(timedelta(hours=8))
+        dt = infer_dt_from_filename("20230411_173626.jpg", tz8)
+        self.assertIsNotNone(dt)
+        self.assertEqual(dt.strftime("%Y-%m-%d %H:%M:%S"), "2023-04-11 17:36:26")
+
+        recs = [
+            {"name": "a.jpg", "folder": "DCIM/Camera", "ts": 1000, "date_local": "2023-04-11", "time_local": "09:00:00", "lat": 35.012, "lon": 135.769, "camera": "CamA"},
+            {"name": "b.jpg", "folder": "DCIM/Camera", "ts": 1200, "date_local": "2023-04-11", "time_local": "09:03:20", "lat": None, "lon": None, "camera": ""},
+            {"name": "c.jpg", "folder": "DCIM/Camera", "ts": 30000, "date_local": "2023-04-11", "time_local": "17:00:00", "lat": 35.662, "lon": 139.731, "camera": "CamA"},
+            {"name": "d.jpg", "folder": "DCIM/Camera", "ts": 30500, "date_local": "2023-04-11", "time_local": "17:08:20", "lat": None, "lon": None, "camera": ""},
+        ]
+        clustered = cluster_photo_records(recs, geo, self_name="Alex")
+        self.assertEqual(len(clustered), 2)
+        self.assertEqual(clustered[0][13], "Kyoto, Japan")
+        self.assertIn("2 photos/videos", clustered[0][12])
+        self.assertEqual(clustered[1][13], "Roppongi, Tokyo, Japan")
+        self.assertIn("2 photos/videos", clustered[1][12])
+
+        # 4. parse_jpeg_exif_header on synthetic little-endian TIFF EXIF+GPS payload
+        # Build minimal TIFF: header(8) + IFD0(2 + 2*12 + 4 = 30 -> off 38) + GPS IFD(2 + 4*12 + 4 = 54 -> off 92) + rationals(48) + dt(20)
+        gps_off = 38
+        lat_off = 92
+        lon_off = 116
+        dt_off = 140
+        dt_bytes = b"2023:04:11 17:36:26\x00"
+        tiff = bytearray()
+        tiff += b"II" + struct.pack("<HI", 42, 8)
+        # IFD0: 2 entries (DateTime=0x0132, GPSInfo=0x8825)
+        tiff += struct.pack("<H", 2)
+        tiff += struct.pack("<HHII", 0x0132, 2, len(dt_bytes), dt_off)
+        tiff += struct.pack("<HHII", 0x8825, 4, 1, gps_off)
+        tiff += struct.pack("<I", 0)
+        # GPS IFD: 4 entries (LatRef='N', Lat=35 deg, LonRef='E', Lon=135.5 deg)
+        tiff += struct.pack("<H", 4)
+        tiff += struct.pack("<HHI", 0x0001, 2, 2) + b"N\x00\x00\x00"
+        tiff += struct.pack("<HHII", 0x0002, 5, 3, lat_off)
+        tiff += struct.pack("<HHI", 0x0003, 2, 2) + b"E\x00\x00\x00"
+        tiff += struct.pack("<HHII", 0x0004, 5, 3, lon_off)
+        tiff += struct.pack("<I", 0)
+        # Rationals + DateTime
+        tiff += struct.pack("<IIIIII", 35, 1, 0, 1, 0, 1)
+        tiff += struct.pack("<IIIIII", 135, 1, 30, 1, 0, 1)
+        tiff += dt_bytes
+        app1_body = b"Exif\x00\x00" + bytes(tiff)
+        jpeg = b"\xFF\xD8\xFF\xE1" + struct.pack(">H", len(app1_body) + 2) + app1_body + b"\xFF\xD9"
+        parsed = parse_jpeg_exif_header(jpeg)
+        self.assertEqual(parsed["datetime"], "2023:04:11 17:36:26")
+        self.assertAlmostEqual(parsed["lat"], 35.0, places=4)
+        self.assertAlmostEqual(parsed["lon"], 135.5, places=4)
 
 
 if __name__ == "__main__":

@@ -21,6 +21,7 @@ from memlog.schema import (
     get_thread_context,
     life_stats,
     list_people,
+    list_places,
     on_this_day,
     open_db,
     person_summary,
@@ -117,6 +118,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_ph.add_argument("--self-name", default="Me", help="Display name for photo author.")
     p_ph.add_argument("--tz-offset", type=int, default=8, help="Local timezone offset from UTC in hours (default 8).")
 
+    p_mtp = sync_sub.add_parser("mtp", help="Scan a USB-connected Android/Samsung phone over Windows MTP (metadata only).")
+    p_mtp.add_argument("--vault", type=Path, default=_default_vault(), help="Private vault directory.")
+    p_mtp.add_argument("--folders", default="DCIM/Camera,DCIM/Trip", help="Comma-separated phone folders under Internal storage.")
+    p_mtp.add_argument("--self-name", default="Me", help="Display name for photo author.")
+    p_mtp.add_argument("--tz-offset", type=int, default=8, help="Local timezone offset from UTC in hours (default 8).")
+    p_mtp.add_argument("--bucket-hours", type=int, default=2, help="Probe EXIF GPS once per N-hour bucket per day (default 2).")
+    p_mtp.add_argument("--all", dest="scan_all", action="store_true", help="Probe EXIF on every single JPEG (slower).")
+
     # rebuild-stats
     p_rb = sub.add_parser("rebuild-stats", help="Upgrade schema and rebuild the fast threads behavioral summary table.")
     p_rb.add_argument("--db", type=Path, default=None)
@@ -188,6 +197,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_tl.add_argument("--limit", type=int, default=60)
     p_tl.add_argument("--db", type=Path, default=None)
     p_tl.add_argument("--vault", type=Path, default=None)
+
+    # places
+    p_pl = sub.add_parser("places", help="Summarize geographic footprint and trips from GPS-tagged photos/locations.")
+    p_pl.add_argument("--query", default=None)
+    p_pl.add_argument("--from", dest="date_from", default=None)
+    p_pl.add_argument("--to", dest="date_to", default=None)
+    p_pl.add_argument("--group-by", choices=["trip", "country", "place"], default="trip")
+    p_pl.add_argument("--source", default="photo")
+    p_pl.add_argument("--limit", type=int, default=60)
+    p_pl.add_argument("--db", type=Path, default=None)
+    p_pl.add_argument("--vault", type=Path, default=None)
 
     # profiles
     p_pr = sub.add_parser("profiles", help="List saved curated dossiers and corrections.")
@@ -262,6 +282,19 @@ def main(argv: list[str] | None = None) -> None:
                 photo_root=args.folder,
                 self_name=args.self_name,
                 tz_offset_hours=args.tz_offset,
+            )
+            _print_json(res)
+            return
+        if args.source == "mtp":
+            from memlog.adapters.mtp_photos import sync_mtp_photos
+
+            res = sync_mtp_photos(
+                vault_dir=args.vault,
+                folders=[f.strip() for f in args.folders.split(",") if f.strip()],
+                self_name=args.self_name,
+                tz_offset_hours=args.tz_offset,
+                bucket_hours=args.bucket_hours,
+                scan_all=args.scan_all,
             )
             _print_json(res)
             return
@@ -341,6 +374,18 @@ def main(argv: list[str] | None = None) -> None:
                     mode=args.mode,
                     date_from=args.date_from,
                     date_to=args.date_to,
+                    limit=args.limit,
+                )
+            )
+        elif args.cmd == "places":
+            _print_json(
+                list_places(
+                    conn,
+                    query=args.query,
+                    date_from=args.date_from,
+                    date_to=args.date_to,
+                    group_by=args.group_by,
+                    source=args.source,
                     limit=args.limit,
                 )
             )
