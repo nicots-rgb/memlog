@@ -342,7 +342,7 @@ def day_snapshot(
         (d_start, d_end),
     ).fetchall()
 
-    # 3. High-signal message timeline
+    # 3. High-signal message timeline (balanced per day so earlier days never starve center/later days)
     if include_groups:
         filter_sql = "event_type IN ('text','quote','location','link','transfer','file','moment','photo','email','calendar')"
     else:
@@ -352,16 +352,33 @@ def day_snapshot(
             "AND event_type IN ('text','quote','location','link','transfer','file','moment','photo','email','calendar')"
         )
 
-    rows = conn.execute(
-        f"""
-        SELECT id, source, date_local, time_local, thread_name, is_group, sender_name, is_self, event_type, text, location_name
-        FROM events
-        WHERE date_local BETWEEN ? AND ? AND {filter_sql}
-        ORDER BY ts ASC
-        LIMIT ?
-        """,
-        (d_start, d_end, limit),
-    ).fetchall()
+    day_list = [(center + timedelta(days=delta)).isoformat() for delta in range(-window_days, window_days + 1)]
+    if len(day_list) == 1:
+        day_budgets = {day_list[0]: limit}
+    else:
+        # Give center day half the budget and split the rest across surrounding days
+        center_budget = max(20, limit // 2)
+        side_budget = max(10, (limit - center_budget) // (len(day_list) - 1))
+        day_budgets = {d: (center_budget if d == center.isoformat() else side_budget) for d in day_list}
+
+    rows = []
+    truncated = False
+    for d in day_list:
+        b = day_budgets[d]
+        d_rows = conn.execute(
+            f"""
+            SELECT id, source, date_local, time_local, thread_name, is_group, sender_name, is_self, event_type, text, location_name
+            FROM events
+            WHERE date_local = ? AND {filter_sql}
+            ORDER BY ts ASC
+            LIMIT ?
+            """,
+            (d, b + 1),
+        ).fetchall()
+        if len(d_rows) > b:
+            truncated = True
+            d_rows = d_rows[:b]
+        rows.extend(d_rows)
 
     total_in_window = conn.execute(
         "SELECT COUNT(*), SUM(is_self) FROM events WHERE date_local BETWEEN ? AND ?",
@@ -413,7 +430,7 @@ def day_snapshot(
             }
             for r in rows
         ],
-        "truncated": len(rows) == limit,
+        "truncated": truncated,
     }
 
 
