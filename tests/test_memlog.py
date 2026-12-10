@@ -88,6 +88,12 @@ class MemlogTests(unittest.TestCase):
             self.assertNotIn("lol check this meme", texts)  # other group chatter excluded
             self.assertEqual(len(snap["active_group_chats"]), 1)
             self.assertEqual(snap["anchors_and_locations"][0]["location"], "Harbor Ramen — 88 West St")
+
+            # Time slice filter works for drilling into afternoon/evening
+            late = day_snapshot(conn, "2024-12-31", window_days=0, time_from="19:02", time_to="19:05")
+            late_texts = [m["text"] for m in late["timeline"]]
+            self.assertNotIn("On my way to the ramen spot now", late_texts)
+            self.assertIn("Table by the window!", late_texts)
         finally:
             conn.close()
 

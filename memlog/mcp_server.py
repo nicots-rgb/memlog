@@ -56,7 +56,7 @@ def tool_specs() -> list[dict[str, Any]]:
                     "date": {"type": "string", "description": "Center date in YYYY-MM-DD format."},
                     "window_days": {
                         "type": "integer",
-                        "description": "Days before and after center date to include (default 1, max 7).",
+                        "description": "Days before and after center date to include (default 0 = exact date; set 1 for +/- 1 day context, max 7).",
                     },
                     "include_groups": {
                         "type": "boolean",
@@ -64,7 +64,15 @@ def tool_specs() -> list[dict[str, Any]]:
                     },
                     "limit": {
                         "type": "integer",
-                        "description": "Max timeline entries to return (default 80, max 200).",
+                        "description": "Max timeline entries to return (default 160, max 300).",
+                    },
+                    "time_from": {
+                        "type": "string",
+                        "description": "Optional start time filter in HH:MM (e.g. '12:00' to read afternoon/evening if a busy day truncated).",
+                    },
+                    "time_to": {
+                        "type": "string",
+                        "description": "Optional end time filter in HH:MM (e.g. '23:59').",
                     },
                 },
                 "required": ["date"],
@@ -145,9 +153,11 @@ def dispatch_tool(db_path: Path, name: str, args: dict[str, Any]) -> dict[str, A
             return day_snapshot(
                 conn,
                 date_str=str(args["date"]),
-                window_days=int(args.get("window_days", 1)),
+                window_days=int(args.get("window_days", 0)),
                 include_groups=bool(args.get("include_groups", False)),
-                limit=int(args.get("limit", 80)),
+                limit=int(args.get("limit", 160)),
+                time_from=args.get("time_from"),
+                time_to=args.get("time_to"),
             )
         if name == "search_life":
             return search_life(

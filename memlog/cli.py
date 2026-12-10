@@ -126,9 +126,11 @@ def build_parser() -> argparse.ArgumentParser:
     # day
     p_day = sub.add_parser("day", help="Reconstruct what happened around a date (YYYY-MM-DD).")
     p_day.add_argument("date", help="YYYY-MM-DD")
-    p_day.add_argument("--window", type=int, default=1)
+    p_day.add_argument("--window", type=int, default=0)
     p_day.add_argument("--groups", action="store_true")
-    p_day.add_argument("--limit", type=int, default=80)
+    p_day.add_argument("--limit", type=int, default=160)
+    p_day.add_argument("--from-time", dest="time_from", default=None)
+    p_day.add_argument("--to-time", dest="time_to", default=None)
     p_day.add_argument("--db", type=Path, default=None)
     p_day.add_argument("--vault", type=Path, default=None)
 
@@ -231,7 +233,17 @@ def main(argv: list[str] | None = None) -> None:
                 )
             )
         elif args.cmd == "day":
-            _print_json(day_snapshot(conn, args.date, window_days=args.window, include_groups=args.groups, limit=args.limit))
+            _print_json(
+                day_snapshot(
+                    conn,
+                    args.date,
+                    window_days=args.window,
+                    include_groups=args.groups,
+                    limit=args.limit,
+                    time_from=args.time_from,
+                    time_to=args.time_to,
+                )
+            )
         elif args.cmd == "context":
             _print_json(get_thread_context(conn, args.event_id, before=args.before, after=args.after))
         elif args.cmd == "person":

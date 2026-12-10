@@ -292,17 +292,27 @@ def search_life(
 def day_snapshot(
     conn: sqlite3.Connection,
     date_str: str,
-    window_days: int = 1,
+    window_days: int = 0,
     include_groups: bool = False,
-    limit: int = 80,
+    limit: int = 160,
+    time_from: str | None = None,
+    time_to: str | None = None,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     window_days = max(0, min(int(window_days), 7))
-    limit = max(10, min(int(limit), 200))
+    limit = max(10, min(int(limit), 300))
 
     center = datetime.strptime(date_str.strip(), "%Y-%m-%d").date()
     d_start = (center - timedelta(days=window_days)).isoformat()
     d_end = (center + timedelta(days=window_days)).isoformat()
+
+    # Optional HH:MM or HH:MM:SS slice within each day (mainly for drilling into afternoon/evening)
+    t_from = (time_from or "").strip()
+    t_to = (time_to or "").strip()
+    if len(t_from) == 5:
+        t_from += ":00"
+    if len(t_to) == 5:
+        t_to += ":59"
 
     # 1. Locations / photos / calendar / email anchors across the window
     anchors = conn.execute(
@@ -365,15 +375,24 @@ def day_snapshot(
     truncated = False
     for d in day_list:
         b = day_budgets[d]
+        d_where = [f"date_local = ?", filter_sql]
+        d_params: list[Any] = [d]
+        if t_from:
+            d_where.append("time_local >= ?")
+            d_params.append(t_from)
+        if t_to:
+            d_where.append("time_local <= ?")
+            d_params.append(t_to)
+        d_params.append(b + 1)
         d_rows = conn.execute(
             f"""
             SELECT id, source, date_local, time_local, thread_name, is_group, sender_name, is_self, event_type, text, location_name
             FROM events
-            WHERE date_local = ? AND {filter_sql}
+            WHERE {' AND '.join(d_where)}
             ORDER BY ts ASC
             LIMIT ?
             """,
-            (d, b + 1),
+            d_params,
         ).fetchall()
         if len(d_rows) > b:
             truncated = True
