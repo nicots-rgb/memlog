@@ -587,6 +587,10 @@ def list_people(
     date_from: str | None = None,
     date_to: str | None = None,
     min_messages: int = 30,
+    min_active_days: int = 1,
+    max_active_days: int | None = None,
+    min_self_ratio: float | None = None,
+    max_self_ratio: float | None = None,
     include_groups: bool = False,
     limit: int = 30,
 ) -> dict[str, Any]:
@@ -594,6 +598,7 @@ def list_people(
     t0 = time.perf_counter()
     limit = max(1, min(int(limit), 100))
     min_messages = max(1, int(min_messages))
+    min_active_days = max(1, int(min_active_days))
 
     order_map = {
         "total": "total DESC",
@@ -607,15 +612,23 @@ def list_people(
 
     use_fast_table = _has_table(conn, "threads") and not date_from and not date_to
     if use_fast_table:
-        g_filter = "" if include_groups else "AND is_group = 0"
+        conds = ["total >= ?", "active_days >= ?"]
+        params: list[Any] = [min_messages, min_active_days]
+        if not include_groups:
+            conds.append("is_group = 0")
+        if max_active_days is not None:
+            conds.append("active_days <= ?")
+            params.append(int(max_active_days))
+        if min_self_ratio is not None:
+            conds.append("self_ratio >= ?")
+            params.append(float(min_self_ratio))
+        if max_self_ratio is not None:
+            conds.append("self_ratio <= ?")
+            params.append(float(max_self_ratio))
+        params.append(limit)
         rows = conn.execute(
-            f"""
-            SELECT * FROM threads
-            WHERE total >= ? {g_filter}
-            ORDER BY {order_sql}
-            LIMIT ?
-            """,
-            (min_messages, limit),
+            f"SELECT * FROM threads WHERE {' AND '.join(conds)} ORDER BY {order_sql} LIMIT ?",
+            params,
         ).fetchall()
         people = [
             {
@@ -638,7 +651,7 @@ def list_people(
         ]
     else:
         where = ["thread_id IS NOT NULL"]
-        params: list[Any] = []
+        params = []
         if not include_groups:
             where.append("is_group = 0")
         if date_from:
@@ -647,6 +660,18 @@ def list_people(
         if date_to:
             where.append("date_local <= ?")
             params.append(date_to.strip())
+
+        having = ["total >= ?", "active_days >= ?"]
+        h_params: list[Any] = [min_messages, min_active_days]
+        if max_active_days is not None:
+            having.append("active_days <= ?")
+            h_params.append(int(max_active_days))
+        if min_self_ratio is not None:
+            having.append("self_ratio >= ?")
+            h_params.append(float(min_self_ratio))
+        if max_self_ratio is not None:
+            having.append("self_ratio <= ?")
+            h_params.append(float(max_self_ratio))
 
         sql = f"""
             SELECT
@@ -666,11 +691,11 @@ def list_people(
             FROM events
             WHERE {' AND '.join(where)}
             GROUP BY thread_id
-            HAVING total >= ?
+            HAVING {' AND '.join(having)}
             ORDER BY {order_sql}
             LIMIT ?
         """
-        rows = conn.execute(sql, [*params, min_messages, limit]).fetchall()
+        rows = conn.execute(sql, [*params, *h_params, limit]).fetchall()
         people = [
             {
                 "thread": r["thread_name"],
@@ -1181,6 +1206,30 @@ def person_summary(conn: sqlite3.Connection, name: str, limit: int = 10) -> dict
     ).fetchall()
     recent_msgs.reverse()
 
+    # Sample 6 messages from the thread's peak month (reveals intense middle chapters!)
+    peak_ym = ""
+    if monthly:
+        peak_ym = max(monthly, key=lambda r: r["total"])["ym"]
+    peak_msgs = []
+    if peak_ym:
+        p_total = conn.execute(
+            "SELECT COUNT(*) FROM events WHERE thread_id = ? AND substr(date_local,1,7) = ? "
+            "AND event_type IN ('text','quote','location','link') AND length(COALESCE(text,'')) > 0",
+            (tid, peak_ym),
+        ).fetchone()[0]
+        p_off = max(0, (p_total // 2) - 3)
+        peak_msgs = conn.execute(
+            """
+            SELECT id, date_local, time_local, sender_name, event_type, text
+            FROM events
+            WHERE thread_id = ? AND substr(date_local,1,7) = ?
+              AND event_type IN ('text','quote','location','link') AND length(COALESCE(text,'')) > 0
+            ORDER BY ts ASC, id ASC
+            LIMIT 6 OFFSET ?
+            """,
+            (tid, peak_ym, p_off),
+        ).fetchall()
+
     # Cross-chat mentions: what was said ABOUT this person in OTHER chats
     mentions_res = search_life(
         conn,
@@ -1252,6 +1301,19 @@ def person_summary(conn: sqlite3.Connection, name: str, limit: int = 10) -> dict
             }
             for r in opening_msgs
         ],
+        "peak_month_sample": {
+            "month": peak_ym,
+            "messages": [
+                {
+                    "event_id": r["id"],
+                    "date": r["date_local"],
+                    "time": r["time_local"],
+                    "sender": r["sender_name"],
+                    "text": _trim(r["text"], 200),
+                }
+                for r in peak_msgs
+            ],
+        },
         "recent_messages": [
             {
                 "event_id": r["id"],
@@ -1323,9 +1385,14 @@ def save_profile(
     facts: dict[str, Any] | None = None,
     user_verified: bool = False,
     merge_facts: bool = True,
+    replace_facts: bool = False,
     as_of_date: str | None = None,
 ) -> dict[str, Any]:
-    """Create or update a curated profile/dossier in the knowledge layer (never mutates events)."""
+    """Create or update a curated profile/dossier in the knowledge layer (never mutates events).
+
+    Passing null (None) for a key inside `facts` deletes that key. Set replace_facts=True to replace
+    the entire facts dict cleanly.
+    """
     norm_kind = (kind or "person").strip().lower()
     if norm_kind not in ("person", "milestone", "place", "topic"):
         raise ValueError("kind must be one of: person, milestone, place, topic")
@@ -1340,7 +1407,6 @@ def save_profile(
         max_d = conn.execute("SELECT MAX(date_local) FROM events").fetchone()[0]
         as_of_date = max_d or datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
-    # Link person profile to thread_id if a matching thread exists
     thread_id = None
     if norm_kind == "person":
         tr = _resolve_person_thread(conn, title)
@@ -1348,11 +1414,10 @@ def save_profile(
             thread_id = tr["thread_id"]
 
     existing = conn.execute("SELECT * FROM profiles WHERE key = ?", (norm_key,)).fetchone()
-    merged_facts = dict(facts or {})
+    incoming_facts = dict(facts or {})
     final_verified = 1 if user_verified else 0
 
     if existing:
-        # Archive previous revision before updating
         conn.execute(
             """
             INSERT INTO profile_revisions
@@ -1370,20 +1435,27 @@ def save_profile(
                 now_iso,
             ),
         )
-        if merge_facts:
+        if merge_facts and not replace_facts:
             try:
-                old_facts = json.loads(existing["facts_json"] or "{}")
+                merged_facts = json.loads(existing["facts_json"] or "{}")
             except Exception:
-                old_facts = {}
-            old_facts.update(merged_facts)
-            merged_facts = old_facts
-        # Preserve user_verified=1 once verified unless explicitly overwritten
+                merged_facts = {}
+            for fk, fv in incoming_facts.items():
+                if fv is None:
+                    merged_facts.pop(fk, None)
+                else:
+                    merged_facts[fk] = fv
+        else:
+            merged_facts = {fk: fv for fk, fv in incoming_facts.items() if fv is not None}
+
         if existing["user_verified"] and not user_verified:
             final_verified = 1
         if not relation and existing["relation"]:
             relation = existing["relation"]
         if not thread_id and existing["thread_id"]:
             thread_id = existing["thread_id"]
+    else:
+        merged_facts = {fk: fv for fk, fv in incoming_facts.items() if fv is not None}
 
     conn.execute(
         """

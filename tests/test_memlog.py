@@ -134,9 +134,12 @@ class MemlogTests(unittest.TestCase):
             self.assertEqual(sam["total"], 30)
             self.assertAlmostEqual(sam["late_night_ratio"], 0.5, places=2)
 
-            # Date-windowed list_people works dynamically
+            # Date-windowed list_people + min_active_days / self_ratio filters
             ppl_2025 = list_people(conn, date_from="2025-01-01", min_messages=1)
             self.assertEqual([p["thread"] for p in ppl_2025["people"]], ["Lin Wei"])
+
+            ppl_multi = list_people(conn, min_messages=2, min_active_days=5, min_self_ratio=0.3, max_self_ratio=0.7)
+            self.assertEqual([p["thread"] for p in ppl_multi["people"]], ["Samira"])
         finally:
             conn.close()
 
@@ -215,11 +218,28 @@ class MemlogTests(unittest.TestCase):
             revs = conn.execute("SELECT COUNT(*) FROM profile_revisions WHERE key = 'person:jordan'").fetchone()[0]
             self.assertEqual(revs, 1)
 
-            # person_summary automatically attaches saved_profile + cross-chat mentions + opening/recent
+            # Null value deletes a stale fact key cleanly
+            r3 = save_profile(
+                conn,
+                key="person:jordan",
+                kind="person",
+                title="Jordan Park",
+                relation="best-friend",
+                summary="Best friend from college.",
+                facts={"favorite_food": None},
+                user_verified=True,
+                as_of_date="2025-01-01",
+            )
+            self.assertNotIn("favorite_food", r3["profile"]["facts"])
+            self.assertEqual(r3["profile"]["facts"]["met_at"], "college")
+
+            # person_summary automatically attaches saved_profile + cross-chat mentions + peak_month_sample
             ps = person_summary(conn, "Jordan")
             self.assertEqual(ps["saved_profile"]["relation"], "best-friend")
             self.assertEqual(ps["mentions_in_other_chats"][0]["thread"], "Lin Wei")
             self.assertEqual(len(ps["monthly_cadence"]), 1)
+            self.assertEqual(ps["peak_month_sample"]["month"], "2024-12")
+            self.assertGreater(len(ps["peak_month_sample"]["messages"]), 0)
 
             # Export to Markdown
             out_dir = Path(self.tmp.name) / "notes"
@@ -274,7 +294,7 @@ class MemlogTests(unittest.TestCase):
 
     def test_mcp_jsonrpc_v02_all_10_tools(self) -> None:
         r_init = handle_jsonrpc_request(self.db_path, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-        self.assertEqual(r_init["result"]["serverInfo"]["version"], "0.2.0")
+        self.assertEqual(r_init["result"]["serverInfo"]["version"], "0.2.1")
 
         r_list = handle_jsonrpc_request(self.db_path, {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
         names = [t["name"] for t in r_list["result"]["tools"]]

@@ -34,12 +34,14 @@ INSTRUCTIONS = (
     "Workflow tips: "
     "(1) For a specific date -> day_snapshot (use time_from/time_to if a busy day truncates); "
     "(2) For a calendar date across years -> on_this_day; "
-    "(3) For a specific person -> person_summary (checks saved_profile, monthly cadence, opening/closing msgs, and cross-chat mentions), "
+    "(3) For a specific person -> person_summary (checks saved_profile, monthly cadence, opening+peak+recent msgs, and cross-chat mentions), "
     "then thread_timeline(person, mode='arc') to read the full relationship arc in one call; "
-    "(4) For macro discovery ('who have I dated?', 'who is my best friend?') -> combine list_people (burst, longevity, late_night) "
-    "with search_life(..., text_only=True, group_by='thread', include_groups=False) and get_profiles; "
-    "(5) After completing a deep portrait or receiving a user correction -> save_profile so future lookups stay fast and accurate "
-    "(only set user_verified=true when the user explicitly stated or confirmed a fact)."
+    "(4) BROAD-DISCOVERY PROTOCOL (CRITICAL for exhaustive/count questions like 'how many people did I date?', 'every trip I took', 'who is my best friend?'): "
+    "NEVER answer from memory of an earlier top-15 list. Always run a systematic sweep first: "
+    "(a) call list_people with date windows + min_active_days=3 + min_self_ratio=0.25 + max_self_ratio=0.75 + limit=80 (across total, burst, and late_night sorts — this filters out 1-day spam/delivery bursts), "
+    "(b) run search_life(..., text_only=True, group_by='thread', include_groups=False, limit=40) with signal keywords (both in-chat signals AND friend-chat mentions like 'tinder OR bumble OR hinge OR date'), "
+    "(c) inspect EVERY serious candidate with person_summary (which includes peak_month_sample) or thread_timeline(mode='arc') before counting; "
+    "(5) After completing a deep portrait or receiving a user correction -> save_profile (set user_verified=true ONLY when the user explicitly stated/confirmed a fact; pass null for a fact key to delete it, or replace_facts=true)."
 )
 
 
@@ -181,6 +183,10 @@ def tool_specs() -> list[dict[str, Any]]:
                     "date_from": {"type": "string", "description": "Optional inclusive start date YYYY-MM-DD."},
                     "date_to": {"type": "string", "description": "Optional inclusive end date YYYY-MM-DD."},
                     "min_messages": {"type": "integer", "description": "Minimum total messages threshold (default 30)."},
+                    "min_active_days": {"type": "integer", "description": "Minimum distinct active days (default 1; set >=3 to filter out 1-day delivery/event bursts)."},
+                    "max_active_days": {"type": "integer", "description": "Optional max active days (useful for isolating short/medium chapters like 3-90 days)."},
+                    "min_self_ratio": {"type": "number", "description": "Optional minimum self_ratio 0..1 (e.g. 0.25 filters out one-way notifications/broadcasts)."},
+                    "max_self_ratio": {"type": "number", "description": "Optional maximum self_ratio 0..1 (e.g. 0.75 filters out self-notes/one-sided threads)."},
                     "include_groups": {"type": "boolean", "description": "Include group chats (default false)."},
                     "limit": {"type": "integer", "description": "Max contacts to return (default 30, max 100)."},
                 },
@@ -230,7 +236,8 @@ def tool_specs() -> list[dict[str, Any]]:
                     "title": {"type": "string", "description": "Display name (e.g. 'Brenda', 'Shanghai Dating Timeline')."},
                     "relation": {"type": "string", "description": "Short tag like 'partner', 'dated', 'best-friend', 'cousin', 'friend', 'coworker'."},
                     "summary": {"type": "string", "description": "Concise, evidence-backed summary or timeline."},
-                    "facts": {"type": "object", "description": "Structured key-value facts (e.g. birthday, active_window, how_we_met, places, corrections)."},
+                    "facts": {"type": "object", "description": "Structured key-value facts (merges into existing facts; pass null for a key to delete it)."},
+                    "replace_facts": {"type": "boolean", "description": "If true, replace the entire facts object instead of merging (default false)."},
                     "user_verified": {"type": "boolean", "description": "True ONLY if the user explicitly stated/confirmed these facts (default false = AI-inferred)."},
                     "as_of_date": {"type": "string", "description": "Optional YYYY-MM-DD evidence cutoff (defaults to latest indexed event date)."},
                 },
@@ -253,6 +260,7 @@ def dispatch_tool(db_path: Path, name: str, args: dict[str, Any]) -> dict[str, A
                 relation=str(args.get("relation", "")),
                 facts=args.get("facts") if isinstance(args.get("facts"), dict) else None,
                 user_verified=bool(args.get("user_verified", False)),
+                replace_facts=bool(args.get("replace_facts", False)),
                 as_of_date=args.get("as_of_date"),
             )
         finally:
@@ -314,6 +322,10 @@ def dispatch_tool(db_path: Path, name: str, args: dict[str, Any]) -> dict[str, A
                 date_from=args.get("date_from"),
                 date_to=args.get("date_to"),
                 min_messages=int(args.get("min_messages", 30)),
+                min_active_days=int(args.get("min_active_days", 1)),
+                max_active_days=int(args["max_active_days"]) if args.get("max_active_days") is not None else None,
+                min_self_ratio=float(args["min_self_ratio"]) if args.get("min_self_ratio") is not None else None,
+                max_self_ratio=float(args["max_self_ratio"]) if args.get("max_self_ratio") is not None else None,
                 include_groups=bool(args.get("include_groups", False)),
                 limit=int(args.get("limit", 30)),
             )

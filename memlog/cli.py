@@ -170,6 +170,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_ppl.add_argument("--from", dest="date_from", default=None)
     p_ppl.add_argument("--to", dest="date_to", default=None)
     p_ppl.add_argument("--min-msgs", type=int, default=30)
+    p_ppl.add_argument("--min-days", type=int, default=1)
+    p_ppl.add_argument("--max-days", type=int, default=None)
+    p_ppl.add_argument("--min-self-ratio", type=float, default=None)
+    p_ppl.add_argument("--max-self-ratio", type=float, default=None)
     p_ppl.add_argument("--groups", action="store_true")
     p_ppl.add_argument("--limit", type=int, default=30)
     p_ppl.add_argument("--db", type=Path, default=None)
@@ -321,6 +325,10 @@ def main(argv: list[str] | None = None) -> None:
                     date_from=args.date_from,
                     date_to=args.date_to,
                     min_messages=args.min_msgs,
+                    min_active_days=args.min_days,
+                    max_active_days=args.max_days,
+                    min_self_ratio=args.min_self_ratio,
+                    max_self_ratio=args.max_self_ratio,
                     include_groups=args.groups,
                     limit=args.limit,
                 )
