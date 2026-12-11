@@ -1,8 +1,10 @@
 # memlog
 
+> **Personal software / reference repo.** I built `memlog` for my own Windows workstation so an offline local LLM (Hermes + Qwen4) can search years of my personal history across WeChat 4.x, USB MTP phone photos, personal Telegram DMs, Google Calendar, filtered Gmail, and Google Drive without uploading private history to cloud AI providers. Shared as-is as a readable reference and fork-to-adapt adapter pattern: swap in your own importers for your setup. It is not packaged as a cross-platform product, and I am not taking feature requests.
+
 Local-first personal life timeline index, relationship/discovery engine, and MCP server designed for offline local LLMs (`v1.0.0`).
 
-Pull your digital breadcrumbs — **WeChat chat history, phone photo EXIF/GPS (offline GeoNames), personal Telegram DMs, Google Calendar, filtered Gmail, and Google Drive metadata** — into a single private SQLite + FTS5 vault on your own machine, and query a decade of life history in milliseconds without sending personal history to cloud AI providers.
+Pull your digital breadcrumbs (**WeChat chat history, phone photo EXIF/GPS with offline GeoNames, personal Telegram DMs, Google Calendar, filtered Gmail, and Google Drive metadata**) into a single private SQLite + FTS5 vault on your own machine, and query a decade of life history in milliseconds without sending personal history to cloud AI providers.
 
 ## Hybrid Privacy Architecture
 
@@ -39,7 +41,7 @@ python memlog.py install-sync-task --self-name "YourName" --every-hours 4
 python memlog.py install-hermes
 ```
 
-## MCP Tools (`v1.0.0` — 14 Unified Tools)
+## MCP Tools (`v1.0.0`, 14 Unified Tools)
 
 | Tool | Purpose |
 |---|---|
@@ -57,6 +59,12 @@ python memlog.py install-hermes
 | `life_stats` | Indexed date range, per-source counts, yearly counts, saved profiles, and `sync_freshness` (including 60-day `photo_sync_due` nudge) |
 | `get_profiles` | List or search curated dossiers, aliases, and user-verified corrections |
 | `save_profile` | Save/update dossiers, `aliases` + `thread` bindings, and corrections (`null` deletes a fact key; raw `events` untouched) |
+
+## Running Tests
+
+```bash
+python -m unittest discover -s tests -v
+```
 
 ## License
 
