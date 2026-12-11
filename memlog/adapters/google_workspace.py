@@ -425,12 +425,17 @@ def _sync_gmail(
     def _fetch_one(mid: str) -> tuple[str, dict[str, Any] | None]:
         qs_parts = [("format", "metadata")] + [("metadataHeaders", h) for h in meta_headers]
         url = f"{GMAIL_BASE}/messages/{urllib.parse.quote(mid)}?{urllib.parse.urlencode(qs_parts)}"
-        try:
-            return mid, _http_json(url, access_token=access_token)
-        except Exception:
-            return mid, None
+        for attempt in range(4):
+            try:
+                return mid, _http_json(url, access_token=access_token)
+            except Exception as e:
+                if "429" in str(e) or "403" in str(e) or "503" in str(e):
+                    time.sleep(0.6 * (2**attempt))
+                    continue
+                return mid, None
+        return mid, None
 
-    with ThreadPoolExecutor(max_workers=12) as pool:
+    with ThreadPoolExecutor(max_workers=5) as pool:
         fetched_items = list(pool.map(_fetch_one, to_fetch))
 
     for mid, m in fetched_items:
