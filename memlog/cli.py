@@ -1,4 +1,4 @@
-"""Command-line interface for memlog."""
+"""Command-line interface for memlog v1.0."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import time
 from datetime import datetime
@@ -16,7 +17,9 @@ from memlog import __version__
 from memlog.mcp_server import default_db_path, serve_stdio
 from memlog.schema import (
     day_snapshot,
+    encounters,
     export_profiles_markdown,
+    fetch_detail,
     get_profiles,
     get_thread_context,
     life_stats,
@@ -26,6 +29,7 @@ from memlog.schema import (
     open_db,
     person_summary,
     rebuild_threads_table,
+    resolve_person,
     search_life,
     thread_timeline,
 )
@@ -96,35 +100,154 @@ def _install_hermes(vault_dir: Path, config_path: Path | None = None) -> dict:
     }
 
 
+def _install_sync_task(vault_dir: Path, self_name: str, every_hours: int = 4, task_name: str = "Memlog-Sync") -> dict:
+    """Install a hidden Windows Scheduled Task to auto-sync PC-side sources silently."""
+    if os.name != "nt":
+        raise RuntimeError("install-sync-task is supported on Windows only.")
+    repo_entry = Path(__file__).resolve().parent.parent / "memlog.py"
+    pyw = Path(sys.executable).with_name("pythonw.exe")
+    if not pyw.exists():
+        pyw = Path(sys.executable)
+
+    log_dir = vault_dir / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    runner = vault_dir / "run_memlog_sync.pyw"
+    runner_src = (
+        "import json, subprocess, sys\n"
+        "from datetime import datetime\n"
+        "from pathlib import Path\n"
+        f"LOG = Path(r'{log_dir / 'sync-last.json'}')\n"
+        f"CMD = [r'{Path(sys.executable)}', r'{repo_entry}', 'sync', 'all', '--vault', r'{vault_dir}', '--self-name', {self_name!r}]\n"
+        "CREATE_NO_WINDOW = 0x08000000\n"
+        "p = subprocess.run(CMD, capture_output=True, text=True, encoding='utf-8', errors='replace', creationflags=CREATE_NO_WINDOW)\n"
+        "rec = {'ran_at': datetime.now().isoformat(), 'returncode': p.returncode, 'stdout': p.stdout[-4000:], 'stderr': p.stderr[-1500:]}\n"
+        "LOG.write_text(json.dumps(rec, ensure_ascii=False, indent=2), encoding='utf-8')\n"
+    )
+    runner.write_text(runner_src, encoding="utf-8")
+
+    ps = (
+        f"$act = New-ScheduledTaskAction -Execute '{pyw}' -Argument '\"{runner}\"'; "
+        f"$trig1 = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(5) -RepetitionInterval (New-TimeSpan -Hours {max(1, int(every_hours))}); "
+        f"$trig2 = New-ScheduledTaskTrigger -AtLogOn; "
+        f"$set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 20); "
+        f"Register-ScheduledTask -TaskName '{task_name}' -Action $act -Trigger @($trig1,$trig2) -Settings $set -Description 'memlog silent incremental sync (WeChat, Telegram, Google)' -Force | Out-Null; "
+        f"(Get-ScheduledTask -TaskName '{task_name}').State"
+    )
+    res = subprocess.run(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if res.returncode != 0:
+        raise RuntimeError(f"Scheduled task registration failed: {res.stderr.strip()}")
+    return {
+        "task_name": task_name,
+        "state": res.stdout.strip(),
+        "every_hours": every_hours,
+        "runner": str(runner),
+        "log": str(log_dir / "sync-last.json"),
+    }
+
+
+def _sync_all(vault_dir: Path, self_name: str, tz_offset_hours: int = 8) -> dict:
+    """Run incremental sync across every configured PC-side source (never fails the batch if one source is offline)."""
+    t0 = time.time()
+    report: dict[str, object] = {"vault": str(vault_dir), "results": {}}
+    results: dict[str, object] = {}
+
+    # 1. WeChat 4.x (always attempted if local WeChat exists)
+    try:
+        from memlog.adapters.wechat4 import sync_wechat4
+
+        results["wechat"] = sync_wechat4(vault_dir=vault_dir, self_name=self_name, tz_offset_hours=tz_offset_hours)
+    except Exception as e:
+        results["wechat"] = {"status": "skipped_or_error", "error": str(e)}
+
+    # 2. Personal Telegram DMs (only if local Telegram Reader is reachable)
+    try:
+        from memlog.adapters.telegram_mcp import sync_telegram_dms
+
+        results["telegram"] = sync_telegram_dms(vault_dir=vault_dir, self_name=self_name, tz_offset_hours=tz_offset_hours)
+    except Exception as e:
+        results["telegram"] = {"status": "skipped_or_error", "error": str(e)}
+
+    # 3. Google (Calendar + Gmail + Drive metadata — only if google-token.sec exists)
+    if (vault_dir / "secrets" / "google-token.sec").exists():
+        try:
+            from memlog.adapters.google_workspace import sync_google
+
+            results["google"] = sync_google(vault_dir=vault_dir, self_name=self_name, tz_offset_hours=tz_offset_hours)
+        except Exception as e:
+            results["google"] = {"status": "skipped_or_error", "error": str(e)}
+    else:
+        results["google"] = {"status": "not_configured", "hint": "Run 'memlog auth google' once to enable Gmail/Calendar/Drive sync."}
+
+    report["results"] = results
+    report["elapsed_sec"] = round(time.time() - t0, 2)
+    return report
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="memlog", description="Local-first personal life timeline index and MCP server.")
     p.add_argument("--version", action="version", version=f"memlog {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     # sync
-    p_sync = sub.add_parser("sync", help="Ingest or incrementally update a local source into the vault.")
+    p_sync = sub.add_parser("sync", help="Ingest or incrementally update local/personal sources into the vault.")
     sync_sub = p_sync.add_subparsers(dest="source", required=True)
 
     p_wx = sync_sub.add_parser("wechat", help="Sync local Windows WeChat 4.x chat history (read-only).")
-    p_wx.add_argument("--vault", type=Path, default=_default_vault(), help="Private vault directory (outside git).")
-    p_wx.add_argument("--wx-dir", type=Path, default=None, help="Optional path to xwechat_files/<account> or db_storage.")
-    p_wx.add_argument("--self-name", default="Me", help="Display name for your own messages.")
-    p_wx.add_argument("--tz-offset", type=int, default=8, help="Local timezone offset from UTC in hours (default 8).")
-    p_wx.add_argument("--full", action="store_true", help="Force full re-decrypt and FTS rebuild.")
+    p_wx.add_argument("--vault", type=Path, default=_default_vault())
+    p_wx.add_argument("--wx-dir", type=Path, default=None)
+    p_wx.add_argument("--self-name", default="Me")
+    p_wx.add_argument("--tz-offset", type=int, default=8)
+    p_wx.add_argument("--full", action="store_true")
 
     p_ph = sync_sub.add_parser("photos", help="Index metadata-only photo EXIF (timestamps + GPS) from a folder.")
-    p_ph.add_argument("folder", type=Path, help="Local photo folder to scan recursively.")
-    p_ph.add_argument("--vault", type=Path, default=_default_vault(), help="Private vault directory.")
-    p_ph.add_argument("--self-name", default="Me", help="Display name for photo author.")
-    p_ph.add_argument("--tz-offset", type=int, default=8, help="Local timezone offset from UTC in hours (default 8).")
+    p_ph.add_argument("folder", type=Path)
+    p_ph.add_argument("--vault", type=Path, default=_default_vault())
+    p_ph.add_argument("--self-name", default="Me")
+    p_ph.add_argument("--tz-offset", type=int, default=8)
 
     p_mtp = sync_sub.add_parser("mtp", help="Scan a USB-connected Android/Samsung phone over Windows MTP (metadata only).")
-    p_mtp.add_argument("--vault", type=Path, default=_default_vault(), help="Private vault directory.")
-    p_mtp.add_argument("--folders", default="DCIM/Camera,DCIM/Trip", help="Comma-separated phone folders under Internal storage.")
-    p_mtp.add_argument("--self-name", default="Me", help="Display name for photo author.")
-    p_mtp.add_argument("--tz-offset", type=int, default=8, help="Local timezone offset from UTC in hours (default 8).")
-    p_mtp.add_argument("--bucket-hours", type=int, default=2, help="Probe EXIF GPS once per N-hour bucket per day (default 2).")
-    p_mtp.add_argument("--all", dest="scan_all", action="store_true", help="Probe EXIF on every single JPEG (slower).")
+    p_mtp.add_argument("--vault", type=Path, default=_default_vault())
+    p_mtp.add_argument("--folders", default="DCIM/Camera,DCIM/Trip")
+    p_mtp.add_argument("--self-name", default="Me")
+    p_mtp.add_argument("--tz-offset", type=int, default=8)
+    p_mtp.add_argument("--bucket-hours", type=int, default=2)
+    p_mtp.add_argument("--all", dest="scan_all", action="store_true")
+
+    p_tg = sync_sub.add_parser("telegram", help="Sync personal 1-on-1 Telegram DMs via local read-only Telegram MCP reader.")
+    p_tg.add_argument("--vault", type=Path, default=_default_vault())
+    p_tg.add_argument("--self-name", default="Me")
+    p_tg.add_argument("--tz-offset", type=int, default=8)
+    p_tg.add_argument("--reader-url", default="http://127.0.0.1:18766/mcp")
+    p_tg.add_argument("--max-chats", type=int, default=120)
+    p_tg.add_argument("--max-per-chat", type=int, default=500)
+    p_tg.add_argument("--full", action="store_true")
+
+    p_gg = sync_sub.add_parser("google", help="Sync personal Google Calendar, filtered Gmail, and Drive metadata (read-only).")
+    p_gg.add_argument("--vault", type=Path, default=_default_vault())
+    p_gg.add_argument("--self-name", default="Me")
+    p_gg.add_argument("--tz-offset", type=int, default=8)
+    p_gg.add_argument("--services", default="calendar,gmail,gdrive", help="Comma-separated: calendar,gmail,gdrive.")
+    p_gg.add_argument("--gmail-years", type=int, default=5, help="Initial backfill horizon for Gmail in years (default 5).")
+    p_gg.add_argument("--gmail-max", type=int, default=3000, help="Max Gmail messages per run (default 3000).")
+    p_gg.add_argument("--full", action="store_true", help="Ignore incremental cursors and re-sync.")
+
+    p_all = sync_sub.add_parser("all", help="Incrementally sync all configured PC-side sources (WeChat, Telegram, Google).")
+    p_all.add_argument("--vault", type=Path, default=_default_vault())
+    p_all.add_argument("--self-name", default="Me")
+    p_all.add_argument("--tz-offset", type=int, default=8)
+
+    # auth
+    p_auth = sub.add_parser("auth", help="One-time local OAuth login for an external personal source.")
+    auth_sub = p_auth.add_subparsers(dest="provider", required=True)
+    p_ag = auth_sub.add_parser("google", help="Authorize read-only Gmail + Calendar + Drive via Desktop client_secret.json.")
+    p_ag.add_argument("--vault", type=Path, default=_default_vault())
+    p_ag.add_argument("--client-secret", type=Path, default=None, help="Path to client_secret.json (default <vault>/secrets/client_secret.json).")
 
     # rebuild-stats
     p_rb = sub.add_parser("rebuild-stats", help="Upgrade schema and rebuild the fast threads behavioral summary table.")
@@ -133,30 +256,44 @@ def build_parser() -> argparse.ArgumentParser:
 
     # search
     p_search = sub.add_parser("search", help="Full-text search across your timeline.")
-    p_search.add_argument("query", nargs="+", help="Search query.")
+    p_search.add_argument("query", nargs="+")
     p_search.add_argument("--db", type=Path, default=None)
     p_search.add_argument("--vault", type=Path, default=None)
     p_search.add_argument("--person", default=None)
     p_search.add_argument("--exclude-person", default=None)
     p_search.add_argument("--source", default=None)
+    p_search.add_argument("--sources", default=None, help="Comma-separated sources (e.g. wechat,gmail,calendar).")
+    p_search.add_argument("--category", default=None)
+    p_search.add_argument("--exclude-categories", default=None)
     p_search.add_argument("--from", dest="date_from", default=None)
     p_search.add_argument("--to", dest="date_to", default=None)
     p_search.add_argument("--self", dest="self_only", action="store_true")
     p_search.add_argument("--text-only", action="store_true")
+    p_search.add_argument("--with-context", action="store_true")
     p_search.add_argument("--group-by", choices=["thread"], default=None)
     p_search.add_argument("--no-groups", action="store_true")
+    p_search.add_argument("--offset", type=int, default=0)
     p_search.add_argument("--limit", type=int, default=15)
 
     # day
     p_day = sub.add_parser("day", help="Reconstruct what happened around a date (YYYY-MM-DD).")
-    p_day.add_argument("date", help="YYYY-MM-DD")
+    p_day.add_argument("date")
     p_day.add_argument("--window", type=int, default=0)
+    p_day.add_argument("--sources", default=None)
     p_day.add_argument("--groups", action="store_true")
+    p_day.add_argument("--offset", type=int, default=0)
     p_day.add_argument("--limit", type=int, default=160)
     p_day.add_argument("--from-time", dest="time_from", default=None)
     p_day.add_argument("--to-time", dest="time_to", default=None)
     p_day.add_argument("--db", type=Path, default=None)
     p_day.add_argument("--vault", type=Path, default=None)
+
+    # detail
+    p_det = sub.add_parser("detail", help="Fetch full untruncated detail for any event_id (including lazy Gmail/Drive reads).")
+    p_det.add_argument("event_id", type=int)
+    p_det.add_argument("--context", type=int, default=6)
+    p_det.add_argument("--db", type=Path, default=None)
+    p_det.add_argument("--vault", type=Path, default=None)
 
     # context
     p_ctx = sub.add_parser("context", help="Read surrounding thread messages for an event_id.")
@@ -166,12 +303,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_ctx.add_argument("--db", type=Path, default=None)
     p_ctx.add_argument("--vault", type=Path, default=None)
 
+    # resolve
+    p_res = sub.add_parser("resolve", help="Resolve a natural name or alias to ranked candidate threads.")
+    p_res.add_argument("person", nargs="+")
+    p_res.add_argument("--limit", type=int, default=10)
+    p_res.add_argument("--db", type=Path, default=None)
+    p_res.add_argument("--vault", type=Path, default=None)
+
     # person
-    p_per = sub.add_parser("person", help="Summarize history with a person (fuzzy name match).")
+    p_per = sub.add_parser("person", help="Summarize history with a person (alias-aware).")
     p_per.add_argument("name", nargs="+")
     p_per.add_argument("--limit", type=int, default=10)
     p_per.add_argument("--db", type=Path, default=None)
     p_per.add_argument("--vault", type=Path, default=None)
+
+    # encounters
+    p_enc = sub.add_parser("encounters", help="Reconstruct likely in-person meetups with a person (newest first).")
+    p_enc.add_argument("person", nargs="+")
+    p_enc.add_argument("--from", dest="date_from", default=None)
+    p_enc.add_argument("--to", dest="date_to", default=None)
+    p_enc.add_argument("--limit", type=int, default=25)
+    p_enc.add_argument("--db", type=Path, default=None)
+    p_enc.add_argument("--vault", type=Path, default=None)
 
     # people
     p_ppl = sub.add_parser("people", help="List contacts with behavioral stats (burst, late_night, longevity, etc.).")
@@ -194,6 +347,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tl.add_argument("--mode", choices=["arc", "chronological"], default="arc")
     p_tl.add_argument("--from", dest="date_from", default=None)
     p_tl.add_argument("--to", dest="date_to", default=None)
+    p_tl.add_argument("--offset", type=int, default=0)
     p_tl.add_argument("--limit", type=int, default=60)
     p_tl.add_argument("--db", type=Path, default=None)
     p_tl.add_argument("--vault", type=Path, default=None)
@@ -220,19 +374,19 @@ def build_parser() -> argparse.ArgumentParser:
 
     # export-notes
     p_ex = sub.add_parser("export-notes", help="Export saved profiles to human-readable local Markdown files.")
-    p_ex.add_argument("--out", type=Path, default=None, help="Output folder (default <vault>/notes).")
+    p_ex.add_argument("--out", type=Path, default=None)
     p_ex.add_argument("--db", type=Path, default=None)
     p_ex.add_argument("--vault", type=Path, default=None)
 
     # on-this-day
     p_otd = sub.add_parser("on-this-day", help="Compare MM-DD across every year in the vault.")
-    p_otd.add_argument("month_day", help="MM-DD (e.g. 12-31)")
+    p_otd.add_argument("month_day")
     p_otd.add_argument("--groups", action="store_true")
     p_otd.add_argument("--db", type=Path, default=None)
     p_otd.add_argument("--vault", type=Path, default=None)
 
     # stats
-    p_st = sub.add_parser("stats", help="Show archive coverage and counts.")
+    p_st = sub.add_parser("stats", help="Show archive coverage, counts, and sync freshness.")
     p_st.add_argument("--db", type=Path, default=None)
     p_st.add_argument("--vault", type=Path, default=None)
 
@@ -245,6 +399,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_ih = sub.add_parser("install-hermes", help="Wire memlog MCP exclusively into local Hermes config.yaml.")
     p_ih.add_argument("--vault", type=Path, default=_default_vault())
     p_ih.add_argument("--config", type=Path, default=None)
+
+    # install-sync-task
+    p_ist = sub.add_parser("install-sync-task", help="Register hidden Windows Scheduled Task for silent background sync.")
+    p_ist.add_argument("--vault", type=Path, default=_default_vault())
+    p_ist.add_argument("--self-name", default="Me")
+    p_ist.add_argument("--every-hours", type=int, default=4)
+    p_ist.add_argument("--task-name", default="Memlog-Sync")
 
     return p
 
@@ -262,46 +423,93 @@ def main(argv: list[str] | None = None) -> None:
         serve_stdio(_resolve_db(args))
         return
 
+    if args.cmd == "auth":
+        if args.provider == "google":
+            from memlog.adapters.google_workspace import authorize_google
+
+            _print_json(authorize_google(vault_dir=args.vault, client_secret_path=args.client_secret))
+            return
+
     if args.cmd == "sync":
         if args.source == "wechat":
             from memlog.adapters.wechat4 import sync_wechat4
 
-            res = sync_wechat4(
-                vault_dir=args.vault,
-                wx_dir=args.wx_dir,
-                self_name=args.self_name,
-                tz_offset_hours=args.tz_offset,
-                full_rebuild=args.full,
+            _print_json(
+                sync_wechat4(
+                    vault_dir=args.vault,
+                    wx_dir=args.wx_dir,
+                    self_name=args.self_name,
+                    tz_offset_hours=args.tz_offset,
+                    full_rebuild=args.full,
+                )
             )
-            _print_json(res)
             return
         if args.source == "photos":
             from memlog.adapters.photos import sync_photos
 
-            res = sync_photos(
-                vault_dir=args.vault,
-                photo_root=args.folder,
-                self_name=args.self_name,
-                tz_offset_hours=args.tz_offset,
+            _print_json(
+                sync_photos(
+                    vault_dir=args.vault,
+                    photo_root=args.folder,
+                    self_name=args.self_name,
+                    tz_offset_hours=args.tz_offset,
+                )
             )
-            _print_json(res)
             return
         if args.source == "mtp":
             from memlog.adapters.mtp_photos import sync_mtp_photos
 
-            res = sync_mtp_photos(
-                vault_dir=args.vault,
-                folders=[f.strip() for f in args.folders.split(",") if f.strip()],
-                self_name=args.self_name,
-                tz_offset_hours=args.tz_offset,
-                bucket_hours=args.bucket_hours,
-                scan_all=args.scan_all,
+            _print_json(
+                sync_mtp_photos(
+                    vault_dir=args.vault,
+                    folders=[f.strip() for f in args.folders.split(",") if f.strip()],
+                    self_name=args.self_name,
+                    tz_offset_hours=args.tz_offset,
+                    bucket_hours=args.bucket_hours,
+                    scan_all=args.scan_all,
+                )
             )
-            _print_json(res)
+            return
+        if args.source == "telegram":
+            from memlog.adapters.telegram_mcp import sync_telegram_dms
+
+            _print_json(
+                sync_telegram_dms(
+                    vault_dir=args.vault,
+                    self_name=args.self_name,
+                    tz_offset_hours=args.tz_offset,
+                    reader_url=args.reader_url,
+                    max_chats=args.max_chats,
+                    max_per_chat=args.max_per_chat,
+                    full_rebuild=args.full,
+                )
+            )
+            return
+        if args.source == "google":
+            from memlog.adapters.google_workspace import sync_google
+
+            _print_json(
+                sync_google(
+                    vault_dir=args.vault,
+                    self_name=args.self_name,
+                    tz_offset_hours=args.tz_offset,
+                    services=[s.strip() for s in args.services.split(",") if s.strip()],
+                    gmail_years=args.gmail_years,
+                    gmail_max=args.gmail_max,
+                    full_rebuild=args.full,
+                )
+            )
+            return
+        if args.source == "all":
+            _print_json(_sync_all(args.vault, self_name=args.self_name, tz_offset_hours=args.tz_offset))
             return
 
     if args.cmd == "install-hermes":
         _print_json(_install_hermes(args.vault, args.config))
+        return
+
+    if args.cmd == "install-sync-task":
+        _print_json(_install_sync_task(args.vault, self_name=args.self_name, every_hours=args.every_hours, task_name=args.task_name))
         return
 
     db_path = _resolve_db(args)
@@ -326,12 +534,17 @@ def main(argv: list[str] | None = None) -> None:
                     person=args.person,
                     exclude_person=args.exclude_person,
                     source=args.source,
+                    sources=[s.strip() for s in args.sources.split(",") if s.strip()] if args.sources else None,
+                    category=args.category,
+                    exclude_categories=[c.strip() for c in args.exclude_categories.split(",") if c.strip()] if args.exclude_categories else None,
                     date_from=args.date_from,
                     date_to=args.date_to,
                     self_only=args.self_only,
                     text_only=args.text_only,
+                    with_context=args.with_context,
                     group_by=args.group_by,
                     include_groups=not args.no_groups,
+                    offset=args.offset,
                     limit=args.limit,
                 )
             )
@@ -342,15 +555,31 @@ def main(argv: list[str] | None = None) -> None:
                     args.date,
                     window_days=args.window,
                     include_groups=args.groups,
+                    sources=[s.strip() for s in args.sources.split(",") if s.strip()] if args.sources else None,
+                    offset=args.offset,
                     limit=args.limit,
                     time_from=args.time_from,
                     time_to=args.time_to,
                 )
             )
+        elif args.cmd == "detail":
+            _print_json(fetch_detail(conn, args.event_id, vault_dir=db_path.parent, context_window=args.context))
         elif args.cmd == "context":
             _print_json(get_thread_context(conn, args.event_id, before=args.before, after=args.after))
+        elif args.cmd == "resolve":
+            _print_json(resolve_person(conn, " ".join(args.person), limit=args.limit))
         elif args.cmd == "person":
-            _print_json(person_summary(conn, " ".join(args.name), limit=args.limit))
+            _print_json(person_summary(conn, person=" ".join(args.name), limit=args.limit))
+        elif args.cmd == "encounters":
+            _print_json(
+                encounters(
+                    conn,
+                    person=" ".join(args.person),
+                    date_from=args.date_from,
+                    date_to=args.date_to,
+                    limit=args.limit,
+                )
+            )
         elif args.cmd == "people":
             _print_json(
                 list_people(
@@ -375,6 +604,7 @@ def main(argv: list[str] | None = None) -> None:
                     mode=args.mode,
                     date_from=args.date_from,
                     date_to=args.date_to,
+                    offset=args.offset,
                     limit=args.limit,
                 )
             )

@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from memlog.adapters.google_workspace import classify_email
 from memlog.adapters.mtp_photos import cluster_photo_records, infer_dt_from_filename
 from memlog.adapters.wechat4 import parse_wechat_message
 from memlog.exif_fast import parse_jpeg_exif_header
@@ -15,7 +16,9 @@ from memlog.mcp_server import handle_jsonrpc_request
 from memlog.schema import (
     build_fts_query,
     day_snapshot,
+    encounters,
     export_profiles_markdown,
+    fetch_detail,
     get_profiles,
     get_thread_context,
     life_stats,
@@ -25,8 +28,10 @@ from memlog.schema import (
     open_db,
     person_summary,
     rebuild_threads_table,
+    resolve_person,
     save_profile,
     search_life,
+    set_meta,
     sync_fts_incremental,
     thread_timeline,
 )
@@ -298,9 +303,9 @@ class MemlogTests(unittest.TestCase):
         self.assertEqual(txt3, "Hello group")
         self.assertEqual(pref3, "wxid_member1")
 
-    def test_mcp_jsonrpc_v02_all_11_tools(self) -> None:
+    def test_mcp_jsonrpc_v10_all_14_tools(self) -> None:
         r_init = handle_jsonrpc_request(self.db_path, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-        self.assertEqual(r_init["result"]["serverInfo"]["version"], "0.2.3")
+        self.assertEqual(r_init["result"]["serverInfo"]["version"], "1.0.0")
 
         r_list = handle_jsonrpc_request(self.db_path, {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
         names = [t["name"] for t in r_list["result"]["tools"]]
@@ -309,8 +314,11 @@ class MemlogTests(unittest.TestCase):
             [
                 "day_snapshot",
                 "search_life",
+                "fetch_detail",
                 "get_thread_context",
+                "resolve_person",
                 "person_summary",
+                "encounters",
                 "thread_timeline",
                 "list_people",
                 "list_places",
@@ -494,6 +502,100 @@ class MemlogTests(unittest.TestCase):
         self.assertEqual(parsed["datetime"], "2023:04:11 17:36:26")
         self.assertAlmostEqual(parsed["lat"], 35.0, places=4)
         self.assertAlmostEqual(parsed["lon"], 135.5, places=4)
+
+    def test_v10_aliases_encounters_selective_sources_and_email_classifier(self) -> None:
+        conn = open_db(self.db_path, readonly=False)
+        try:
+            # Add synthetic decoy + real alias-mapped thread + Calendar + Gmail + Drive + Telegram
+            extra = [
+                ("wechat", "s0:decoy", 1730000000, "2024-10-27", "10:00:00", "wx_decoy", "Robs Friend", 0, "wx_decoy", "Robs Friend", 0, "text", "hey", None, None, None, None, "personal"),
+                ("wechat", "s0:rgv1", 1730100000, "2024-10-28", "18:00:00", "wx_rgv", "RGV X", 0, "wx_me", "Alex", 1, "text", "On my way to the jazz bar now!", None, None, None, None, "personal"),
+                ("wechat", "s0:rgv2", 1730100060, "2024-10-28", "18:01:00", "wx_rgv", "RGV X", 0, "wx_rgv", "RGV X", 0, "location", "[Location] Blue Note Jazz", "Blue Note Jazz", 31.22, 121.45, None, "personal"),
+                ("wechat", "s0:rgv3", 1730100120, "2024-10-28", "18:02:00", "wx_rgv", "RGV X", 0, "wx_rgv", "RGV X", 0, "text", "Inside at the bar, see you!", None, None, None, None, "personal"),
+                ("calendar", "gcal:1", 1730100000, "2024-10-28", "18:00:00", "calendar", "Google Calendar", 0, "self", "Alex", 1, "calendar", "[Calendar] Jazz night with Robert @ Blue Note", "Blue Note", None, None, None, "calendar"),
+                ("gmail", "gm:1", 1730100000, "2024-10-28", "09:00:00", "gmail:t1", "Airline Co", 0, "booking@airline.example", "Airline Co", 0, "email", "[Email · travel] Flight confirmation to Tokyo — Booking ABC123", None, None, None, '{"gmail_id":"gm:1"}', "travel"),
+                ("gdrive", "gd:1", 1730100000, "2024-10-28", "11:00:00", "gdrive", "Google Drive", 0, "self", "Alex", 1, "drive", "[Drive · Doc] Tokyo Trip Notes (modified 2024-10-28)", None, None, None, '{"file_id":"gd:1"}', "drive"),
+                ("telegram", "tg:99:1", 1730103600, "2024-10-28", "19:00:00", "tg:99", "Sam TG", 0, "99", "Sam TG", 0, "text", "Catching jazz later?", None, None, None, None, "personal"),
+            ]
+            conn.executemany(
+                "INSERT INTO events (source, source_id, ts, date_local, time_local, thread_id, thread_name, is_group, sender_id, sender_name, is_self, event_type, text, location_name, lat, lon, meta_json, category) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                extra,
+            )
+            conn.commit()
+            sync_fts_incremental(conn, rebuild=True)
+            rebuild_threads_table(conn)
+
+            # Bind alias "Robert" -> thread "RGV X"
+            save_profile(
+                conn,
+                key="person:robert",
+                kind="person",
+                title="Robert",
+                relation="friend",
+                thread="RGV X",
+                aliases=["Rob", "Robert"],
+                summary="Jazz friend.",
+                user_verified=True,
+            )
+
+            # resolve_person maps "Robert" to "RGV X" at rank 0
+            rp = resolve_person(conn, "Robert")
+            self.assertEqual(rp["candidates"][0]["thread"], "RGV X")
+            self.assertEqual(rp["candidates"][0]["match_reason"], "profile_alias")
+
+            # person_summary accepts `person=` and attaches paired pin context
+            ps = person_summary(conn, person="Robert")
+            self.assertEqual(ps["primary_thread"], "RGV X")
+            self.assertTrue(len(ps["recent_locations"][0]["context"]) >= 1)
+
+            # encounters combines pins + meetup cues + calendar overlap in ONE call
+            enc = encounters(conn, "Robert")
+            self.assertEqual(enc["resolved_thread"], "RGV X")
+            self.assertEqual(enc["encounters"][0]["date"], "2024-10-28")
+            self.assertEqual(len(enc["encounters"][0]["pins"]), 1)
+            self.assertEqual(len(enc["encounters"][0]["calendar"]), 1)
+
+            # search_life returns hits_by_source, filters by sources + category + with_context
+            s_all = search_life(conn, "Tokyo", text_only=True)
+            self.assertIn("gmail", s_all["hits_by_source"])
+            self.assertIn("gdrive", s_all["hits_by_source"])
+            s_gm = search_life(conn, "Tokyo", sources=["gmail"], category="travel", text_only=True)
+            self.assertEqual(s_gm["count"], 1)
+            self.assertEqual(s_gm["results"][0]["source"], "gmail")
+
+            s_ctx = search_life(conn, "jazz", sources=["wechat"], with_context=True)
+            self.assertGreaterEqual(len(s_ctx["results"][0]["context"]), 1)
+
+            # day_snapshot capped per-source anchors + events_by_source
+            snap = day_snapshot(conn, "2024-10-28")
+            self.assertIn("calendar", snap["anchors_by_source"])
+            self.assertIn("gmail", snap["anchors_by_source"])
+            self.assertIn("gdrive", snap["anchors_by_source"])
+
+            # fetch_detail returns expanded chat context
+            det = fetch_detail(conn, s_ctx["results"][0]["event_id"], context_window=3)
+            self.assertEqual(det["source"], "wechat")
+            self.assertGreaterEqual(len(det["thread_context"]), 2)
+
+            # life_stats 60-day photo sync nudge
+            set_meta(conn, "last_photo_sync_at", "2025-01-01T00:00:00+00:00")
+            conn.commit()
+            st = life_stats(conn)
+            self.assertTrue(st["sync_freshness"]["photo_sync_due"])
+            self.assertGreater(st["sync_freshness"]["photo_sync_age_days"], 60)
+
+            # Gmail index-time classifier
+            keep_tr, cat_tr = classify_email({"subject": "Your Flight Confirmation to Kyoto", "from": "noreply@trip.com"}, ["INBOX"], "Boarding pass attached")
+            self.assertTrue(keep_tr)
+            self.assertEqual(cat_tr, "travel")
+            keep_pr, cat_pr = classify_email({"subject": "50% off summer sale!", "from": "promo@shop.com", "list-unsubscribe": "<mailto:unsub@shop.com>"}, ["CATEGORY_PROMOTIONS"], "Buy now")
+            self.assertFalse(keep_pr)
+            self.assertEqual(cat_pr, "promo")
+            keep_me, cat_me = classify_email({"subject": "Dinner Friday?", "from": "friend@example.com"}, ["INBOX"], "Want to meet at 7?")
+            self.assertTrue(keep_me)
+            self.assertEqual(cat_me, "personal")
+        finally:
+            conn.close()
 
 
 if __name__ == "__main__":
