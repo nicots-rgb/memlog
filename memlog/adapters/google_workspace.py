@@ -16,6 +16,7 @@ Hybrid architecture:
 from __future__ import annotations
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import email.utils
 import hashlib
 import html
@@ -421,12 +422,19 @@ def _sync_gmail(
     by_cat: dict[str, int] = {}
     meta_headers = ["From", "To", "Subject", "Date", "List-Unsubscribe"]
 
-    for mid in to_fetch:
+    def _fetch_one(mid: str) -> tuple[str, dict[str, Any] | None]:
         qs_parts = [("format", "metadata")] + [("metadataHeaders", h) for h in meta_headers]
         url = f"{GMAIL_BASE}/messages/{urllib.parse.quote(mid)}?{urllib.parse.urlencode(qs_parts)}"
         try:
-            m = _http_json(url, access_token=access_token)
+            return mid, _http_json(url, access_token=access_token)
         except Exception:
+            return mid, None
+
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        fetched_items = list(pool.map(_fetch_one, to_fetch))
+
+    for mid, m in fetched_items:
+        if not m:
             continue
         labels = m.get("labelIds") or []
         hdrs = {
