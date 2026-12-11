@@ -126,12 +126,12 @@ def _install_sync_task(vault_dir: Path, self_name: str, every_hours: int = 4, ta
     runner.write_text(runner_src, encoding="utf-8")
 
     ps = (
+        "$ErrorActionPreference = 'Stop'; "
         f"$act = New-ScheduledTaskAction -Execute '{pyw}' -Argument '\"{runner}\"'; "
-        f"$trig1 = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(5) -RepetitionInterval (New-TimeSpan -Hours {max(1, int(every_hours))}); "
-        f"$trig2 = New-ScheduledTaskTrigger -AtLogOn; "
+        f"$trig = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(5) -RepetitionInterval (New-TimeSpan -Hours {max(1, int(every_hours))}) -RepetitionDuration (New-TimeSpan -Days 3650); "
         f"$set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 20); "
-        f"Register-ScheduledTask -TaskName '{task_name}' -Action $act -Trigger @($trig1,$trig2) -Settings $set -Description 'memlog silent incremental sync (WeChat, Telegram, Google)' -Force | Out-Null; "
-        f"(Get-ScheduledTask -TaskName '{task_name}').State"
+        f"Register-ScheduledTask -TaskName '{task_name}' -Action $act -Trigger $trig -Settings $set -Description 'memlog silent incremental sync (WeChat, Telegram, Google)' -Force | Out-Null; "
+        f"(Get-ScheduledTask -TaskName '{task_name}').State.ToString()"
     )
     res = subprocess.run(
         ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps],
