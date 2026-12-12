@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from memlog import __version__
 from memlog.adapters.google_workspace import classify_email
 from memlog.adapters.mtp_photos import cluster_photo_records, infer_dt_from_filename
 from memlog.adapters.wechat4 import parse_wechat_message
@@ -305,7 +306,7 @@ class MemlogTests(unittest.TestCase):
 
     def test_mcp_jsonrpc_v10_all_14_tools(self) -> None:
         r_init = handle_jsonrpc_request(self.db_path, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-        self.assertEqual(r_init["result"]["serverInfo"]["version"], "1.0.0")
+        self.assertEqual(r_init["result"]["serverInfo"]["version"], __version__)
 
         r_list = handle_jsonrpc_request(self.db_path, {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
         names = [t["name"] for t in r_list["result"]["tools"]]
