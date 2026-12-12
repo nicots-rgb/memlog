@@ -34,7 +34,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from memlog.schema import open_db, rebuild_threads_table, set_meta, sync_fts_incremental
+from memlog.schema import cjk_pad, open_db, rebuild_threads_table, set_meta, sync_fts_incremental
 from memlog.secrets import read_secret_file, write_secret_file
 
 GOOGLE_SCOPES = [
@@ -282,6 +282,40 @@ def _parse_iso_to_local(raw: str, local_tz: timezone) -> datetime | None:
         return None
 
 
+def _replace_snapshot(conn, source: str, rows: list[tuple]) -> None:
+    """Refresh a complete source window without invalidating retained event IDs."""
+    incoming = {row[1] for row in rows}
+    with conn:
+        old = conn.execute("SELECT id, source_id FROM events WHERE source = ?", (source,)).fetchall()
+        conn.executemany("DELETE FROM events WHERE id = ?",
+                         [(rid,) for rid, key in old if key not in incoming])
+        conn.executemany(
+            """
+            INSERT INTO events
+            (source, source_id, ts, date_local, time_local, thread_id, thread_name, is_group,
+             sender_id, sender_name, is_self, event_type, text, location_name, lat, lon, meta_json, category)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(source, source_id) DO UPDATE SET
+                ts=excluded.ts, date_local=excluded.date_local, time_local=excluded.time_local,
+                thread_id=excluded.thread_id, thread_name=excluded.thread_name, is_group=excluded.is_group,
+                sender_id=excluded.sender_id, sender_name=excluded.sender_name, is_self=excluded.is_self,
+                event_type=excluded.event_type, text=excluded.text, location_name=excluded.location_name,
+                lat=excluded.lat, lon=excluded.lon, meta_json=excluded.meta_json, category=excluded.category
+            """,
+            rows,
+        )
+        # FTS is standalone. Keep this source consistent even if the next API call fails.
+        conn.executemany("DELETE FROM events_fts WHERE rowid = ?", [(row[0],) for row in old])
+        current = conn.execute(
+            "SELECT id, text, thread_name, sender_name, location_name FROM events WHERE source = ?",
+            (source,),
+        )
+        conn.executemany(
+            "INSERT INTO events_fts(rowid, text, thread_name, sender_name, location_name) VALUES (?,?,?,?,?)",
+            [(row[0], *(cjk_pad(value) for value in row[1:])) for row in current],
+        )
+
+
 def _sync_calendar(conn, access_token: str, local_tz: timezone, self_name: str, self_email: str) -> dict[str, Any]:
     time_min = (datetime.now(timezone.utc) - timedelta(days=3650)).strftime("%Y-%m-%dT00:00:00Z")
     time_max = (datetime.now(timezone.utc) + timedelta(days=365)).strftime("%Y-%m-%dT23:59:59Z")
@@ -359,18 +393,9 @@ def _sync_calendar(conn, access_token: str, local_tz: timezone, self_name: str, 
         if not page_token:
             break
 
-    conn.execute("DELETE FROM events WHERE source = 'calendar'")
-    if rows:
-        conn.executemany(
-            """
-            INSERT OR REPLACE INTO events
-            (source, source_id, ts, date_local, time_local, thread_id, thread_name, is_group,
-             sender_id, sender_name, is_self, event_type, text, location_name, lat, lon, meta_json, category)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-            """,
-            rows,
-        )
-    conn.commit()
+    if page_token:
+        raise RuntimeError("Calendar page limit reached; previous snapshot retained")
+    _replace_snapshot(conn, "calendar", rows)
     return {"events_indexed": len(rows)}
 
 
@@ -590,18 +615,7 @@ def _sync_drive(conn, access_token: str, local_tz: timezone, self_name: str, sel
         if not page_token:
             break
 
-    conn.execute("DELETE FROM events WHERE source = 'gdrive'")
-    if rows:
-        conn.executemany(
-            """
-            INSERT OR REPLACE INTO events
-            (source, source_id, ts, date_local, time_local, thread_id, thread_name, is_group,
-             sender_id, sender_name, is_self, event_type, text, location_name, lat, lon, meta_json, category)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-            """,
-            rows,
-        )
-    conn.commit()
+    _replace_snapshot(conn, "gdrive", rows)
     return {"files_indexed": len(rows)}
 
 

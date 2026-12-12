@@ -170,7 +170,7 @@ def open_db(db_path: Path, readonly: bool = False) -> sqlite3.Connection:
     if readonly:
         if not db_path.exists():
             raise FileNotFoundError(f"memlog database not found: {db_path}")
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
         conn.row_factory = sqlite3.Row
         return conn
     db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2128,11 +2128,11 @@ def encounters(
             )
 
         # 2. Arrival / meetup / RSVP / 接龙 cues inside the thread
-        cue_q = build_fts_query(
-            'arrived OR "on my way" OR omw OR "see you" OR "outside" OR "at the door" OR "table" '
-            'OR llegando OR llegue OR "ya estoy" OR 到了 OR 接龙',
-            text_only=True,
-        )
+        # Keep ORs outside the free-text tokenizer, which drops operators
+        # at quoted-fragment boundaries. Each cue is a single literal phrase.
+        cues = ("arrived", "on my way", "omw", "see you", "outside", "at the door",
+                "table", "llegando", "llegue", "ya estoy", "到了", "接龙")
+        cue_q = " OR ".join(build_fts_query(f'"{cue}"', text_only=True) for cue in cues)
         if cue_q:
             cues = conn.execute(
                 f"""
